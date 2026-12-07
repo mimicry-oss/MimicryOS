@@ -673,6 +673,64 @@ pub extern "C" fn rust_ipc_recv(buf: *mut u8, len_out: *mut u64, cap_out: *mut u
 }
 
 #[no_mangle]
+// 快照命令内核侧助手 (1.0 scope 第 3 项): shell 的 snapshot 命令经此向 MFS 服务
+// 发 MFS_IPC_SNAP_* 请求, 阻塞等应答, 返回 mfs_resp.status (0=成功)。
+// create 成功时 resp.value = 快照 id, 调用方从 out+4 读。
+// send/recv 都剥 IPC 头 (rust_ipc_send 拷载荷, rust_ipc_recv_ch 拷载荷),
+// 所以 buf 直接组 mfs_req/mfs_resp, 不带 6 字节头。
+pub extern "C" fn rust_snap_call(op: u16, arg0: u32, out: *mut u8) -> i32 {
+    let tok = unsafe { mfs_ep_cli() };
+    if tok == 0 {
+        return -1;
+    }
+    let mut req = [0u8; 28];
+    unsafe {
+        let d = req.as_mut_ptr();
+        // mfs_req: op u16, fd u16, off u32, len u32, arg0 u32, arg1 u32, shm_off u32
+        core::ptr::write(d as *mut u16, op);
+        core::ptr::write(d.add(2) as *mut u16, 0u16);
+        core::ptr::write(d.add(4) as *mut u32, 0u32);
+        core::ptr::write(d.add(8) as *mut u32, 0u32);
+        core::ptr::write(d.add(12) as *mut u32, arg0);
+        core::ptr::write(d.add(16) as *mut u32, 0u32);
+        core::ptr::write(d.add(20) as *mut u32, 0u32);
+    }
+    if rust_ipc_send(tok, req.as_ptr(), 28, 0) != 0 {
+        return -2;
+    }
+    let (cid, _) = match unsafe { ep_channel(tok) } {
+        Some(x) => x,
+        None => return -3,
+    };
+    let mut len_out = 0u64;
+    let mut cap_out = 0u32;
+    let mut resp = [0u8; 28];
+    // recv 非阻塞: 服务端要等下一个 tick 才被调度处理, 自旋重试等应答。
+    // timer tick 会抢占当前任务, 服务端跑完应答落进队列, 自旋自然收齐。
+    let mut got = false;
+    let mut spin = 0u32;
+    // [fix] 单通道 IPC: 服务端要等下一个 tick 才被调度处理请求,
+    // 自旋等不到应答 — 周期性 SYS_SLEEP 让出 CPU, 服务跑完应答落进队列。
+    while spin < 40000000u32 {
+        spin += 1;
+        if spin % 200000 == 0 {
+            unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
+        }
+        if rust_ipc_recv_ch(cid, resp.as_mut_ptr(), &mut len_out, &mut cap_out) == 0 {
+            got = true;
+            break;
+        }
+    }
+    if !got {
+        return -4;
+    }
+    let status = unsafe { core::ptr::read_volatile(resp.as_ptr() as *const i32) };
+    if !out.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), out, 28); }
+    }
+    status
+}
+
 pub extern "C" fn rust_ipc_recv_ch(cid: usize, buf: *mut u8, len_out: *mut u64, cap_out: *mut u32) -> i32 {
     if cid >= NCHAN {
         return -3;
@@ -1098,7 +1156,7 @@ unsafe fn spawn_mfs_app() -> u64 {
     }
     patch_user_region(MFS_TOKEN);
     // MFS 的能力令牌: 内核写进令牌页 (用户态按固定地址取)
-    core::ptr::write_volatile(MFS_TOKEN as *mut u32, mfs_cap());
+    core::ptr::write_volatile(MFS_TOKEN as *mut u32, mfs_cap());  // 服务端 TOKEN_ADDR=0x3FF000 (块调用令牌)
     // MFS 服务端自己的 IPC 端点 (令牌页), 客户端端点在 MFSCLI 令牌页
     const MFS_EP_TOKEN: u64 = 0x003F_F008;
     const MFSCLI_TOKEN: u64 = 0x003F_F00C;

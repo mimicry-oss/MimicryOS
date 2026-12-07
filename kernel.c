@@ -27,6 +27,7 @@ extern int ata_drv_read(unsigned long long lba, unsigned short count, void *buf)
 extern int ata_drv_write(unsigned long long lba, unsigned short count, void *buf);
 /* [test] run 命令: tmpfs ELF → 新任务 */
 extern unsigned long long rust_spawn_file(unsigned char *name, unsigned char *arg, unsigned long long arglen); /* [test] run 命令 */
+extern int rust_snap_call(unsigned short op, unsigned int arg0, char *out); /* [test] snapshot 命令内核侧 IPC 助手 */
 extern void asm_sysinfo_collect(unsigned char *out);   /* [test] 纯汇编 CPU 信息收集 */
 extern unsigned int asm_spin_trylock(unsigned long long *lock); /* [test] 纯汇编原子锁 */
 extern void asm_spin_unlock(unsigned long long *lock);
@@ -676,6 +677,7 @@ void shell(void) {
                 user_prompt();
             } else if (cmd[0] == 'h' && cmd[1] == 'e' && cmd[2] == 'l' && cmd[3] == 'p' && cmd[4] == '\0') {
                 fb_print("Commands: clear about modules memory scan sysinfo\n");
+                fb_print("  snapshot create|list|restore <id>|delete <id>\n");
                 fb_print("  ls desktop mkfile format cat del dir disk\n");
                 fb_print("  date echo whoami touch write size rm type\n");
                 fb_print("  reboot shutdown run <file>\n");
@@ -766,6 +768,98 @@ void shell(void) {
                 user_prompt();
             } else if (cmd[0] == 't' && cmd[1] == 'y' && cmd[2] == 'p' && cmd[3] == 'e' && cmd[4] == ' ') {
                 fat12_read_file(&cmd[5]);
+                user_prompt();
+            } else if (cmd[0] == 's' && cmd[1] == 'n' && cmd[2] == 'a' && cmd[3] == 'p' && cmd[4] == 's' && cmd[5] == 'h' && cmd[6] == 'o' && cmd[7] == 't' && cmd[8] == ' ') {
+                /* snapshot create|list|restore <id>|delete <id>: 内核侧经 IPC 向 MFS 服务发请求 */
+                char snap_sub[16];
+                char snap_arg[16];
+                const char *sp = &cmd[9];
+                int sn = 0;
+                while (*sp != ' ' && *sp && sn < 15) snap_sub[sn++] = *sp++;
+                snap_sub[sn] = '\0';
+                if (*sp == ' ') sp++;
+                sn = 0;
+                while (*sp != ' ' && *sp && sn < 15) snap_arg[sn++] = *sp++;
+                snap_arg[sn] = '\0';
+                if (strcmp(snap_sub, "create") == 0) {
+                    char sout[28];
+                    int st = rust_snap_call(0x20, 0, sout);
+                    if (st == 0) {
+                        unsigned int id = *(unsigned int *)(sout + 4);
+                        char tmp[48];
+                        int n = 0;
+                        const char *pre = "snap created: ";
+                        int pi = 0;
+                        while (pre[pi]) tmp[n++] = pre[pi++];
+                        char digs[12];
+                        int dn = 0;
+                        unsigned int v = id;
+                        if (v == 0) digs[dn++] = '0';
+                        while (v) { digs[dn++] = '0' + (v % 10); v /= 10; }
+                        int kk = dn - 1;
+                        while (kk >= 0) tmp[n++] = digs[kk--];
+                        tmp[n] = '\0';
+                        fb_print(tmp);
+                    } else {
+                        fb_print("snapshot create failed\n");
+                    }
+                } else if (strcmp(snap_sub, "restore") == 0) {
+                    unsigned int id = 0;
+                    int ok = 0;
+                    if (*snap_arg) {
+                        unsigned long v = 0;
+                        const char *q = snap_arg;
+                        while (*q >= '0' && *q <= '9') { v = v * 10 + (unsigned long)(*q - '0'); q++; }
+                        if (*q == '\0' && v <= 0xFFFFFFFFul) { id = (unsigned int)v; ok = 1; }
+                    }
+                    if (ok) {
+                        int st = rust_snap_call(0x21, id, 0);
+                        if (st == 0) fb_print("snapshot restored\n");
+                        else fb_print("snapshot restore failed\n");
+                    } else {
+                        fb_print("usage: snapshot restore <id>\n");
+                    }
+                } else if (strcmp(snap_sub, "delete") == 0) {
+                    unsigned int id = 0;
+                    int ok = 0;
+                    if (*snap_arg) {
+                        unsigned long v = 0;
+                        const char *q = snap_arg;
+                        while (*q >= '0' && *q <= '9') { v = v * 10 + (unsigned long)(*q - '0'); q++; }
+                        if (*q == '\0' && v <= 0xFFFFFFFFul) { id = (unsigned int)v; ok = 1; }
+                    }
+                    if (ok) {
+                        int st = rust_snap_call(0x22, id, 0);
+                        if (st == 0) fb_print("snapshot deleted\n");
+                        else fb_print("snapshot delete failed\n");
+                    } else {
+                        fb_print("usage: snapshot delete <id>\n");
+                    }
+                } else if (strcmp(snap_sub, "list") == 0) {
+                    char sout[28];
+                    int st = rust_snap_call(0x23, 0, sout);
+                    if (st == 0) {
+                        unsigned int cnt = *(unsigned int *)(sout + 4);
+                        char tmp[32];
+                        int n = 0;
+                        const char *pre = "snapshots: ";
+                        int pi = 0;
+                        while (pre[pi]) tmp[n++] = pre[pi++];
+                        char digs[12];
+                        int dn = 0;
+                        unsigned int v = cnt;
+                        if (v == 0) digs[dn++] = '0';
+                        while (v) { digs[dn++] = '0' + (v % 10); v /= 10; }
+                        int kk = dn - 1;
+                        while (kk >= 0) tmp[n++] = digs[kk--];
+                        tmp[n] = '\0';
+                        fb_print(tmp);
+                    } else {
+                        fb_print("snapshot list failed\n");
+                    }
+                } else {
+                    fb_print("usage: snapshot create|list|restore <id>|delete <id>\n");
+                }
                 user_prompt();
             } else if (cmd[0] == 'r' && cmd[1] == 'e' && cmd[2] == 'b' && cmd[3] == 'o' && cmd[4] == 'o' && cmd[5] == 't' && cmd[6] == '\0') {
                 outb(0x64, 0xFE);
