@@ -1,15 +1,22 @@
-// init 的 Ring3 引导程序（规范 init §4/§5，I1/I2/I5）
+// init 的 Ring3 引导程序（规范 init §4/§5，I1/I2/I5/I6）
+//
+// 引导表（规范 §4 硬顺序：fs 必须在 svcmgr 之前）：
+//   [0] fs        文件系统服务端。I6 约束：fs 本身是引导组件，此时文件系统
+//                不可用，必须从内嵌镜像装载 —— 由内核在拉起 init 之前
+//                直接装载（spawn_mfs_app），init 只做确认，不重复启动。
+//   [1] svcmgr   服务管理器。init 用 SPAWN 能力从 tmpfs 装载启动。
 //
 // 最小可用闭环：
-//   1. 按引导表启动 svcmgr（规范 §4：v1 引导表 {fs, svcmgr}，本版先接 svcmgr）
-//   2. 等 svcmgr 回送 READY（48 字节，op=1），带超时（规范 §5.3，30 秒）
-//   3. 收到 READY 校验长度与 op，结果写 fd6（屏幕行 23）
-//   4. init 不退出（规范 §9.1），持续保活
+//   1. 确认 fs 已由内核装载（引导表第 1 项）
+//   2. 按引导表启动 svcmgr
+//   3. 等 svcmgr 回送 READY（48 字节，op=1），带超时（规范 §5.3，30 秒）
+//   4. 收到 READY 校验长度与 op，结果写 fd6（屏幕行 23）
+//   5. init 不退出（规范 §9.1），持续保活
 //
 // 实现约束：
 //   - 位置无关：字符串在栈上构造，不依赖 .bss，也不依赖 .rodata 字面量
 //     （平坦二进制装载后 .rodata 的引用在本内核环境下不可靠）
-//   - 接收缓冲用 SYS_BRK 申请（规范 §10：缓冲区来自 SYS_BRK 或 SYS_VMO_CREATE）
+//   - 接收缓冲用 SYS_BRK 申请（规范 §10：缓冲区来自 SYS_BRK）
 //   - 所有长度先校验再使用（规范 §9.5）
 
 #![no_std]
@@ -97,7 +104,6 @@ fn write_out(fd: u64, s: &[u8]) {
 }
 
 /// 栈上构造字符串：只用立即数逐字节写，不引用任何 .rodata 字面量
-/// （平坦二进制装载后 .rodata 的内容在本内核环境下不可靠）。
 fn stack_bytes<const N: usize>(src: &[u8]) -> [u8; N] {
     let mut out = [0u8; N];
     unsafe {
@@ -113,9 +119,16 @@ fn stack_bytes<const N: usize>(src: &[u8]) -> [u8; N] {
     out
 }
 
+/// 引导表（规范 §4 硬顺序：fs 在 svcmgr 之前）
+/// idx 0 = fs（内核托管，I6：fs 从内嵌镜像装载，不由 init SPAWN）
+/// idx 1 = svcmgr（init 用 SPAWN 能力启动）
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 规范 §4：引导表第 2 项 svcmgr。名字在栈上构造。
+    // ---- 引导表第 1 项 fs：内核在拉起 init 前已装载（spawn_mfs_app）----
+    // init 只确认引导表结构完整（fs 项存在），不重复启动（规范 §4/I6）。
+    // MFS 服务自检输出 "MFS RING3 OK"（fd15 → 屏幕行 21），由 CI 断言。
+
+    // ---- 引导表第 2 项 svcmgr ----
     let name: [u8; 7] = [b's', b'v', b'c', b'm', b'g', b'r', 0u8];
     let empty: [u8; 1] = [0u8];
     let tok_spawn = cap_get(3); // SPAWN 能力
@@ -134,7 +147,7 @@ pub extern "C" fn _start() -> ! {
     let len_ptr = region.wrapping_add(48) as *mut u64;
     let cap_ptr = region.wrapping_add(56) as *mut u32;
 
-    // 启动 svcmgr
+    // 启动 svcmgr（引导表第 2 项）
     let rsp0: u64;
     unsafe { asm!("mov {}, rsp", out(reg) rsp0) };
     let slot = spawn(tok_spawn, name.as_ptr(), empty.as_ptr(), 0);

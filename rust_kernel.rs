@@ -962,6 +962,8 @@ extern "C" {
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
     fn init_ready_ep_set(c: u32);
+    fn init_req_ep() -> u32;
+    fn init_req_ep_set(c: u32);
     fn mfs_ep_srv() -> u32;
     fn mfs_ep_srv_set(c: u32);
     fn mfs_ep_cli() -> u32;
@@ -1905,6 +1907,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
+                8 => init_req_ep(),
                 _ => 0,
             };
             // 令牌必须真的存在 (能力槽有效), 否则拒绝
@@ -2154,6 +2157,8 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // init 的 READY 端点 (规范 I5): 动态创建一条通道, 令牌经 SYS_CAP_GET(4)
         // 交给 init, 也写进 svcmgr 令牌页让其回送 READY。
         init_ready_ep_set(rust_ep_create(0));
+        // init 的请求端点 (svcmgr→init: START/STOP 转发, 规范 init §2)
+        init_req_ep_set(rust_ep_create(0));
         // MFS 文件系统服务的 IPC 端点对 (规范 init §4: fs 在引导表内, 常驻服务):
         // 一条新通道, 两端各持一个端点能力 —— 服务端端写 MFS 令牌页,
         // 客户端端写新的 MFSCLI 令牌页, 供用户态快照工具等发起请求。
@@ -2313,7 +2318,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             }
             // 把 NASM 写的 svcmgr 包装成 tmpfs ELF，供 init 用 SYS_SPAWN 拉起。
             // READY 端点令牌由 svcmgr 自己经 SYS_CAP_GET(4) 取, 不再依赖固定令牌页。
-            static mut SVC_IMG: [u8; 512] = [0; 512];
+            static mut SVC_IMG: [u8; 1024] = [0; 1024];
             let sp = core::ptr::addr_of_mut!(SVC_IMG) as *mut u8;
             let slen = elfprog::build_image_code(
                 core::slice::from_raw_parts_mut(sp, 512),

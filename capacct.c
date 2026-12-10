@@ -15,6 +15,7 @@ static unsigned int netdrv_ep_c;
 static unsigned int netstack_ep_c;   /* 帧通道 TX 方向: 协议栈→驱动 */
 static unsigned int init_spawn_c;
 static unsigned int init_ready_ep_c;
+static unsigned int init_req_ep_c;
 static unsigned int mfs_cap_v;
 static unsigned int mfs_ep_srv_c, mfs_ep_cli_c;
 static unsigned int payload_tok, payload2_tok, payload3_tok, ep_q_tok, ep_r_tok, ep0_tok;
@@ -77,6 +78,7 @@ void capacct_init(void) {
     netdrv_ep_c = 0;
     init_spawn_c = 0;
     init_ready_ep_c = 0;
+    init_req_ep_c = 0;
     mfs_cap_v = 0;
     payload_tok = payload2_tok = payload3_tok = ep_q_tok = ep_r_tok = ep0_tok = 0;
 }
@@ -85,6 +87,8 @@ unsigned int init_spawn_cap(void) { return init_spawn_c; }
 void init_spawn_cap_set(unsigned int c) { init_spawn_c = c; }
 unsigned int init_ready_ep(void) { return init_ready_ep_c; }
 void init_ready_ep_set(unsigned int c) { init_ready_ep_c = c; }
+unsigned int init_req_ep(void) { return init_req_ep_c; }
+void init_req_ep_set(unsigned int c) { init_req_ep_c = c; }
 
 unsigned int hwcap_io(void) { return hwcap_io_h; }
 unsigned int netdrv_ep_cap(void) { return netdrv_ep_c; }
