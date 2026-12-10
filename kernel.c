@@ -784,11 +784,6 @@ void shell(void) {
                 if (strcmp(snap_sub, "create") == 0) {
                     char sout[28];
                     int st = rust_snap_call(0x20, 0, sout);
-                    cursor_x = 0;
-                    cursor_y = 30;
-                    fb_print("ST=");
-                    print_int(st);
-                    fb_print("\n");
                     if (st == 0) {
                         unsigned int id = *(unsigned int *)(sout + 4);
                         char tmp[48];

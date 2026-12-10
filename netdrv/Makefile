@@ -3,14 +3,14 @@
 # 网络规范 §8: 平坦二进制装载到 0x400000, 代码位置无关, 入口结束调 SYS_EXIT(60)。
 # 本文件用 GAS / AT&T 语法。
 
-AS      ?= as
+AS      ?= x86_64-linux-gnu-as
 LD      ?= ld
 OBJCOPY ?= objcopy
 
 all: netdrv.bin
 
 netdrv.o: netdrv.S
-	$(AS) --64 -o $@ $<
+	$(AS) -o $@ $<
 
 netdrv.elf: netdrv.o link.ld
 	$(LD) -T link.ld -nostdlib -z noexecstack --no-pie -o $@ netdrv.o
