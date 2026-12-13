@@ -2321,7 +2321,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             static mut SVC_IMG: [u8; 1024] = [0; 1024];
             let sp = core::ptr::addr_of_mut!(SVC_IMG) as *mut u8;
             let slen = elfprog::build_image_code(
-                core::slice::from_raw_parts_mut(sp, 512),
+                core::slice::from_raw_parts_mut(sp, 1024),
                 0x0040_0000,
                 include_bytes!("svcmgr/ring3.bin"),
             );
