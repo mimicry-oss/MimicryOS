@@ -46,7 +46,7 @@ RUSTC ?= rustc
 RUST_OK := $(shell command -v rustc >/dev/null 2>&1 && echo yes)
 ifeq ($(RUST_OK),yes)
 OBJS += rust_kernel.o
-rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin net/netstack.bin init/init.bin svcmgr/ring3.bin uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin uapp/probe_ipc.bin
+rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin net/netstack.bin init/init.bin svcmgr/ring3.bin init/rs/mini.o uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin uapp/probe_ipc.bin
 	$(RUSTC) --crate-type lib --target x86_64-unknown-none --edition 2021 \
 	    -C opt-level=2 -C relocation-model=static \
 	    --emit=obj -o $@ $<
@@ -125,8 +125,11 @@ init/rs/ring3.o: init/rs/ring3.rs
 	$(RUSTC) --crate-type bin --target x86_64-unknown-none --edition 2021 \
 	    -C panic=abort -C relocation-model=static --emit=obj -o $@ $<
 
-init/init.elf: init/rs/ring3.o init/link.ld
-	$(LD) -T init/link.ld -nostdlib --no-pie -o $@ $<
+init/rs/mini.o: init/rs/mini.S
+	$(CROSS_AS) $(ASFLAGS) -o $@ $<
+
+init/init.elf: init/rs/ring3.o init/rs/mini.o init/link.ld
+	$(LD) -T init/link.ld -nostdlib --no-pie -o $@ init/rs/ring3.o init/rs/mini.o
 
 init/init.bin: init/init.elf
 	$(OBJCOPY) -O binary $< $@

@@ -964,6 +964,8 @@ extern "C" {
     fn init_ready_ep_set(c: u32);
     fn init_req_ep() -> u32;
     fn init_req_ep_set(c: u32);
+    fn init_task_cap() -> u32;
+    fn init_task_cap_set(c: u32);
     fn mfs_ep_srv() -> u32;
     fn mfs_ep_srv_set(c: u32);
     fn mfs_ep_cli() -> u32;
@@ -1908,6 +1910,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
                 8 => init_req_ep(),
+                9 => init_task_cap(),
                 _ => 0,
             };
             // 令牌必须真的存在 (能力槽有效), 否则拒绝
@@ -2159,6 +2162,8 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         init_ready_ep_set(rust_ep_create(0));
         // init 的请求端点 (svcmgr→init: START/STOP 转发, 规范 init §2)
         init_req_ep_set(rust_ep_create(0));
+        // init 的 TASK 能力 (规范 I3: init 能终止它启动的任务, SYS_TASK_TERM 需要)
+        init_task_cap_set(rust_cap_grant(capability::CAP_TASK, 0));
         // MFS 文件系统服务的 IPC 端点对 (规范 init §4: fs 在引导表内, 常驻服务):
         // 一条新通道, 两端各持一个端点能力 —— 服务端端写 MFS 令牌页,
         // 客户端端写新的 MFSCLI 令牌页, 供用户态快照工具等发起请求。
@@ -2205,13 +2210,13 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let c2 = (*s).spawn_user(u2, userland2::stack_top());
         // ELF 任务: 镜像先落 tmpfs 文件 "init", 再从文件读回解析装载
         // —— 打通 文件系统 → ELF 解析 → ring3 进程 的完整链路
-        static mut ELF_IMG: [u8; 512] = [0; 512];
+        static mut ELF_IMG: [u8; 16384] = [0; 16384];
         static mut ELF_SEG: [u8; 0x1000] = [0; 0x1000];
         static mut ELF_STACK: [u8; 4096] = [0; 4096];
         let img = core::ptr::addr_of_mut!(ELF_IMG) as *mut u8;
         let seg_base = core::ptr::addr_of_mut!(ELF_SEG) as u64;
         // 段虚拟基址 = 段实际地址, 装载即按恒等地址拷贝, 无需额外建页
-        let img_len = elfprog::build_image(core::slice::from_raw_parts_mut(img, 512), seg_base);
+        let img_len = elfprog::build_image(core::slice::from_raw_parts_mut(img, 16384), seg_base);
         // 1) 镜像落盘
         let fh = match FS.open(b"init") {
             Some(h) => h,
@@ -2252,7 +2257,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             return -4;
         }
         // 2) 从文件读回, 解析并装载
-        let bin_len = FS.read(fh, 0, core::slice::from_raw_parts_mut(img, 512));
+        let bin_len = FS.read(fh, 0, core::slice::from_raw_parts_mut(img, 16384));
         let elf_entry = elfprog::load(core::slice::from_raw_parts(img, bin_len), |va, bytes, _| {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len());
             Ok(())
@@ -2305,10 +2310,10 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // init.bin 是位置无关平坦二进制, 用与 hello/argv 相同的 ELF 包装
         // 走 tmpfs → ELF 解析 → ring3 装载链路, 不依赖 .bss。
         {
-            static mut INIT_IMG: [u8; 4096] = [0; 4096];
+            static mut INIT_IMG: [u8; 16384] = [0; 16384];
             let ip = core::ptr::addr_of_mut!(INIT_IMG) as *mut u8;
             let ilen = elfprog::build_image_code(
-                core::slice::from_raw_parts_mut(ip, 4096),
+                core::slice::from_raw_parts_mut(ip, 16384),
                 0x0040_0000,
                 include_bytes!("init/init.bin"),
             );
