@@ -22,6 +22,14 @@ void interrupt_dispatcher(interrupt_frame_t* frame) {
         print("\n  RIP: ");
         print_hex((unsigned int)(frame->rip >> 32));  /* 高 32 位先顶着, 反正内核住在高地址 */
         print_hex((unsigned int)frame->rip);
+        if (frame->int_no == 14) {
+            /* 调试: 页错误故障地址 CR2 (定位用户态页错误) */
+            unsigned long long cr2;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            print("\n  CR2: ");
+            print_hex((unsigned int)(cr2 >> 32));
+            print_hex((unsigned int)cr2);
+        }
         print("\n  System halted!\n");
         while(1) { __asm__ volatile("hlt"); }
     }
