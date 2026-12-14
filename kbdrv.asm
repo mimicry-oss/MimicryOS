@@ -38,6 +38,8 @@ global kb_cfg_read
 global kb_cfg_write
 kb_cfg_read:  resd 1       ; 自证: init 读到的 8042 配置字节
 kb_cfg_write: resd 1       ; 自证: init 写回的 8042 配置字节
+kb_dbg_cnt:  resd 1          ; [debug] 中断计数
+kb_dbg_col:  resd 1          ; [debug] 调试列
 
 section .text
 
@@ -47,6 +49,25 @@ global kbdrv_take
 extern idt_set_gate
 
 ; ---------------- 初始化: 换 33 号门 + 放行 IRQ1 + 8042 中断使能 ----------------
+; [debug] 在固定列写一个字节 (fb 基址 0xED000000, stride 4096)
+fb_dbg_put:
+    ; dl = 字节, ecx = 列 → 写到 0xED000000 + 0x10000 + col*4096
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    movzx eax, dl
+    mov rsi, 0xED000000
+    add rsi, 0x00010000          ; 行 16 (16*4096)
+    imul ecx, 4096
+    add rsi, rcx
+    mov byte [rsi], al
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
 kbdrv_init:
     mov edi, 33
     mov rsi, strict qword kbdrv_irq1
@@ -118,6 +139,16 @@ kbdrv_irq1:
     push rax
     push rcx
     push rdx
+
+    ; [debug] 中断是否触发: 在屏幕第 29 行写一个递增的点
+    mov al, byte [rel kb_dbg_cnt]
+    add al, 1
+    mov byte [rel kb_dbg_cnt], al
+    movzx eax, al
+    movzx edx, byte [rel kb_dbg_col]
+    add dl, 1
+    mov byte [rel kb_dbg_col], dl
+    call fb_dbg_put
 
     xor eax, eax
     in al, 0x60             ; al = 扫描码

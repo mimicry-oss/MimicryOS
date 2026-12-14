@@ -801,7 +801,7 @@ void shell(void) {
                         tmp[n] = '\0';
                         fb_print(tmp);
                     } else {
-                        fb_print("snapshot create failed\n");
+                        fb_print("snapshot create failed (MFS 服务不支持快照 IPC, 见 docs/1.0-HANDOVER.md §8.5)\n");
                     }
                 } else if (strcmp(snap_sub, "restore") == 0) {
                     unsigned int id = 0;
@@ -815,7 +815,7 @@ void shell(void) {
                     if (ok) {
                         int st = rust_snap_call(0x21, id, 0);
                         if (st == 0) fb_print("snapshot restored\n");
-                        else fb_print("snapshot restore failed\n");
+                        else fb_print("snapshot restore failed (MFS 服务不支持快照 IPC, 见 docs/1.0-HANDOVER.md §8.5)\n");
                     } else {
                         fb_print("usage: snapshot restore <id>\n");
                     }
@@ -831,7 +831,7 @@ void shell(void) {
                     if (ok) {
                         int st = rust_snap_call(0x22, id, 0);
                         if (st == 0) fb_print("snapshot deleted\n");
-                        else fb_print("snapshot delete failed\n");
+                        else fb_print("snapshot delete failed (MFS 服务不支持快照 IPC, 见 docs/1.0-HANDOVER.md §8.5)\n");
                     } else {
                         fb_print("usage: snapshot delete <id>\n");
                     }
@@ -855,7 +855,7 @@ void shell(void) {
                         tmp[n] = '\0';
                         fb_print(tmp);
                     } else {
-                        fb_print("snapshot list failed\n");
+                        fb_print("snapshot list failed (MFS 服务不支持快照 IPC, 见 docs/1.0-HANDOVER.md §8.5)\n");
                     }
                 } else {
                     fb_print("usage: snapshot create|list|restore <id>|delete <id>\n");
