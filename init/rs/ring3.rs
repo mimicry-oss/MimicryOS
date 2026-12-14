@@ -23,6 +23,8 @@ const SYS_BRK: u64 = 15;
 const SYS_SLEEP: u64 = 14;
 const SYS_YIELD: u64 = 12;
 const SYS_CAP_GET: u64 = 27;
+const SYS_TASK_TERM: u64 = 25;
+const SYS_IPC_SEND: u64 = 4;
 const SYS_SPAWN: u64 = 11;
 
 /// READY 等待超时：30 秒 / 100ms 一轮（规范 §5.3）
@@ -81,6 +83,33 @@ fn ipc_recv_nb(tok: u64, buf: *mut u8, len_out: *mut u64, cap_out: *mut u32) -> 
 #[inline(always)]
 fn sleep(ticks: u64) {
     unsafe { asm!("int 0x80", in("rax") SYS_SLEEP, in("rsi") ticks, lateout("rax") _) }
+}
+
+#[inline(always)]
+fn sys_task_term(cap: u64, slot: u64) -> u64 {
+    let ret: u64;
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") SYS_TASK_TERM, in("rdi") cap, in("rsi") slot,
+            lateout("rax") ret,
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+fn ipc_send(tok: u64, buf: *const u8, len: u64) -> u64 {
+    let ret: u64;
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") SYS_IPC_SEND, in("rdi") tok,
+            in("rsi") buf, in("rdx") len,
+            lateout("rax") ret,
+        );
+    }
+    ret
 }
 
 /// 写一串字节到屏幕某行（fd 映射见 rust_kernel.rs 的 SYS_WRITE 分支）
@@ -221,8 +250,95 @@ pub extern "C" fn _start() -> ! {
     };
     write_out(6, &msg);
 
-    // init 不退出（规范 §9.1）：持续保活
+    // ---- 服务管理请求循环（规范 §6）----
+    // init 不退出（规范 §9.1）：持续保活，处理 svcmgr 的 SPAWN/TERMINATE 请求。
+    let tok_req = cap_get(8);   // init 请求端点 (svcmgr→init)
+    let tok_task = cap_get(9);  // TASK 能力 (SYS_TASK_TERM 需要)
+
     loop {
-        sleep(100);
+        // 非阻塞接收请求（规范 §6.6：同一时刻只处理一个请求）
+        unsafe {
+            core::ptr::write(len_ptr, 0u64);
+            core::ptr::write(cap_ptr, 0u32);
+        }
+        let r = ipc_recv_nb(tok_req, buf, len_ptr, cap_ptr);
+        if r != 0 {
+            // 无请求: 休眠后重试
+            sleep(10);
+            continue;
+        }
+
+        // 解析请求（规范 §6.2）：op@0, tag@4, arg0@8
+        let req_len = unsafe { core::ptr::read(len_ptr) };
+        let op = unsafe { core::ptr::read(buf as *const u32) };
+        let tag = unsafe { core::ptr::read(buf.add(4) as *const u32) };
+        let arg0 = unsafe { core::ptr::read(buf.add(8) as *const u32) };
+
+        // 构造应答（规范 §6.2）：op@0, status@4, tag@8, value@12
+        let mut resp = [0u8; 48];
+        let rp = resp.as_mut_ptr();
+        unsafe {
+            core::ptr::write(rp as *mut u32, op);
+            core::ptr::write(rp.add(8) as *mut u32, tag);
+        }
+
+        let status: i32;
+        let value: u32;
+        match op {
+            // SPAWN (规范 §6.3): arg0 = 请求区总长, 请求区内含 path
+            1 => {
+                // 请求区从消息偏移 12 开始 (op+tag+arg0 之后)
+                // 最小实现: 路径直接内联在消息里, arg0 为路径长度
+                let path_len = if arg0 > 36 { 36 } else { arg0 } as usize;
+                let path_ptr = unsafe { buf.add(12) };
+                // 路径必须是 NUL 结尾 (规范 §9.5)
+                let mut ok = path_len > 0 && path_len <= 36;
+                if ok {
+                    // 检查 NUL 结尾
+                    let mut i = 0;
+                    while i < path_len {
+                        if unsafe { *path_ptr.add(i) } == 0 {
+                            ok = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                if !ok {
+                    status = -22; // EINVAL
+                    value = 0;
+                } else {
+                    let tid = spawn(tok_spawn, path_ptr, empty.as_ptr(), 0);
+                    if tid == u64::MAX || tid == 0 {
+                        status = -12; // ENOMEM
+                        value = 0;
+                    } else {
+                        status = 0;
+                        value = tid as u32;
+                    }
+                }
+            }
+            // TERMINATE (规范 §6.4): arg0 = 任务槽号
+            2 => {
+                let r = sys_task_term(tok_task, arg0 as u64);
+                if r == 0 {
+                    status = 0;
+                    value = 0;
+                } else {
+                    status = -9; // EBADF
+                    value = 0;
+                }
+            }
+            _ => {
+                status = -22; // EINVAL
+                value = 0;
+            }
+        }
+        unsafe {
+            core::ptr::write(rp.add(4) as *mut i32, status);
+            core::ptr::write(rp.add(12) as *mut u32, value);
+        }
+        // 回发应答（规范 §6.2）
+        ipc_send(tok_req, resp.as_ptr(), 48);
     }
 }
