@@ -1474,6 +1474,36 @@ unsafe fn spawn_unpack_app() -> u64 {
     }
 }
 
+// 包管理器激活进程 (规范 §3/§4.2: 生成世代并切换)
+const ACT_RUN: u64 = 0x0054_0000;
+const ACT_STACK: u64 = 0x0054_8000;
+const ACT_BIN: &[u8] = include_bytes!("pkg/act_main.bin");
+const ACT_LEN: usize = ACT_BIN.len();
+
+#[no_mangle]
+#[used]
+#[link_section = ".act_blob"]
+pub static ACT_BLOB: [u8; ACT_LEN] = *include_bytes!("pkg/act_main.bin");
+
+unsafe fn spawn_act_app() -> u64 {
+    let blob: &[u8] = &ACT_BLOB;
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    patch_user_region(ACT_RUN);
+    patch_user_region(ACT_STACK - 8);
+    let dst: *mut u8 = ACT_RUN as *mut u8;
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(ACT_RUN, ACT_STACK) {
+        Some(i) => {
+            (*s).set_irq_top(i, irq_top_for(i));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
 unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     let dbg = core::ptr::addr_of_mut!(SPAWN_DBG);
     *dbg = 0;
@@ -1774,7 +1804,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断),
         // fd13→行30 / fd14→行31 (快照客户端),
         // fd15→行32 (协议栈服务)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 18 {
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 19 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1793,6 +1823,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 16 => 33,   // 包管理器下载进程 (规范 §3)
                 17 => 34,   // 验证进程
                 18 => 35,   // 解包进程
+                19 => 36,   // 激活进程
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2448,6 +2479,9 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         spawn_dl_app(); // 包管理器下载进程 (规范 §3: 只取数据, 不写 store)
         spawn_vf_app(); // 包管理器验证进程 (规范 §3: 只校验哈希)
         spawn_unpack_app(); // 包管理器解包进程 (规范 §3: 唯一写 store)
+        // 激活进程 (规范 §4.2) 不随启动自启: 它在包安装流程中按需触发,
+        // 开机自启会占用 MFS 网关的在途标记, 干扰快照等命令。
+        // spawn_act_app();
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
