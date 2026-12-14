@@ -1076,6 +1076,8 @@ extern "C" {
     fn netstack_ep_set(c: u32);
     fn netstack_sock_main() -> u32;
     fn netstack_sock_main_set(c: u32);
+    fn dl_ep() -> u32;
+    fn dl_ep_set(c: u32);
     fn init_spawn_cap() -> u32;
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
@@ -1402,6 +1404,36 @@ unsafe fn spawn_dl_app() -> u64 {
     core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
     let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
     match (*s).spawn_user(DL_RUN, DL_STACK) {
+        Some(i) => {
+            (*s).set_irq_top(i, irq_top_for(i));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
+// 包管理器验证进程 (规范 §3: 只校验签名与哈希)
+const VF_RUN: u64 = 0x0058_0000;
+const VF_STACK: u64 = 0x005C_0000;
+const VF_BIN: &[u8] = include_bytes!("pkg/vf_main.bin");
+const VF_LEN: usize = VF_BIN.len();
+
+#[no_mangle]
+#[used]
+#[link_section = ".vf_blob"]
+pub static VF_BLOB: [u8; VF_LEN] = *include_bytes!("pkg/vf_main.bin");
+
+unsafe fn spawn_vf_app() -> u64 {
+    let blob: &[u8] = &VF_BLOB;
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    patch_user_region(VF_RUN);
+    patch_user_region(VF_STACK - 8);
+    let dst: *mut u8 = VF_RUN as *mut u8;
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(VF_RUN, VF_STACK) {
         Some(i) => {
             (*s).set_irq_top(i, irq_top_for(i));
             i as u64
@@ -2046,7 +2078,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 2 => netdrv_ep_cap(),
                 5 => netstack_ep(),   // 驱动侧取 TX 通道端点
                 6 => netstack_ep(),   // 协议栈侧取 TX 通道端点
-                11 => netstack_sock_main(), // 应用取协议栈 socket 主端点 (同一通道另一端)
+                11 => netstack_sock_main(), // 应用取协议栈 socket 主端点
+                12 => dl_ep(),        // 验证进程取下载进程端点 (同一通道另一端)
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
@@ -2373,6 +2406,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         spawn_netdrv_app(); // ring3 网卡驱动服务 (网络规范 §2)
         spawn_netstack_app(); // ring3 协议栈服务 (网络规范 §2, 依赖帧通道)
         spawn_dl_app(); // 包管理器下载进程 (规范 §3: 只取数据, 不写 store)
+        spawn_vf_app(); // 包管理器验证进程 (规范 §3: 只校验哈希)
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
