@@ -1074,6 +1074,8 @@ extern "C" {
     fn netdrv_ep_set(c: u32);
     fn netstack_ep() -> u32;
     fn netstack_ep_set(c: u32);
+    fn netstack_sock_main() -> u32;
+    fn netstack_sock_main_set(c: u32);
     fn init_spawn_cap() -> u32;
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
@@ -2013,7 +2015,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 1 => 1,
                 2 => netdrv_ep_cap(),
                 5 => netstack_ep(),   // 驱动侧取 TX 通道端点
-                6 => netstack_ep(),   // 协议栈侧取 TX 通道端点 (同一通道另一端)
+                6 => netstack_ep(),   // 协议栈侧取 TX 通道端点
+                11 => netstack_sock_main(), // 应用取协议栈 socket 主端点 (同一通道另一端)
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),

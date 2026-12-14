@@ -12,7 +12,8 @@ static unsigned char cap_owner[CACCT_SLOTS];
 /* 跨模块共享的能力令牌 (见 capacct.h) */
 static unsigned int hwcap_io_h;
 static unsigned int netdrv_ep_c;
-static unsigned int netstack_ep_c;   /* 帧通道 TX 方向: 协议栈→驱动 */
+static unsigned int netstack_ep_c;
+static unsigned int netstack_sock_main_c;   /* 帧通道 TX 方向: 协议栈→驱动 */
 static unsigned int init_spawn_c;
 static unsigned int init_ready_ep_c;
 static unsigned int init_fs_ready_ep_c;
@@ -34,6 +35,8 @@ unsigned int netdrv_ep(void) { return netdrv_ep_c; }
 void netdrv_ep_set(unsigned int c) { netdrv_ep_c = c; }
 unsigned int netstack_ep(void) { return netstack_ep_c; }
 void netstack_ep_set(unsigned int c) { netstack_ep_c = c; }
+unsigned int netstack_sock_main(void) { return netstack_sock_main_c; }
+void netstack_sock_main_set(unsigned int c) { netstack_sock_main_c = c; }
 unsigned int payload_token(void) { return payload_tok; }
 void payload_token_set(unsigned int c) { payload_tok = c; }
 unsigned int payload2_token(void) { return payload2_tok; }

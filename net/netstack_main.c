@@ -179,11 +179,26 @@ static inline long long sys_call(long long nr, long long a1, long long a2,
 #define NS_OP_CONNECT 2
 #define NS_OP_CLOSE   4
 #define NS_OP_STATUS  5
+#define NS_OP_DATA    6    /* 数据面: 应用→栈 发送数据 */
+
+/* 规范 §5.4: 64B 环头 + 发送环 + 接收环, 两环平分剩余空间 */
+#define NS_RING_HDR   64
+#define NS_RING_SIZE  4096
+#define NS_RING_DATA  (NS_RING_SIZE - NS_RING_HDR)
+#define NS_RING_HALF  (NS_RING_DATA / 2)
+/* 环头布局: 0=snd_wpos 4=snd_rpos 8=rcv_wpos 12=rcv_rpos 16=flags */
+#define NS_RING_SND_W 0
+#define NS_RING_SND_R 4
+#define NS_RING_RCV_W 8
+#define NS_RING_RCV_R 12
+#define NS_RING_FLAGS 16
+#define NS_RING_NOTIFY 1u   /* 有数据/有空间通知 */
 
 struct ns_socket {
     net_tcp_pcb  pcb;
     unsigned int ep;        /* 应用持有的套接字端点 */
     unsigned int vmo;       /* 共享内存环 (规范 §5.4) */
+    unsigned char ring[NS_RING_SIZE]; /* 环镜像: 服务端读写位置 */
     int          used;
 };
 
@@ -196,6 +211,7 @@ struct netstack_ctx {
     unsigned int   tx_ep;          /* 协议栈→驱动 端点 */
     unsigned int   rx_ep;          /* 驱动→协议栈 端点 */
     unsigned int   main_ep;        /* 应用→协议栈 主端点 (SOCKET 请求) */
+    int            skip_recv;     /* 应答回发后跳过下一轮收 (防自激) */
     struct ns_socket socks[NS_SOCK_MAX]; /* 已创建的套接字 */
     unsigned int   rx_len;         /* 重组中的帧长 */
     unsigned int   rx_seen_start;  /* 重组状态 */
@@ -360,10 +376,11 @@ void netstack_main(void)
 
     sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
 
-    /* 主端点: 应用→协议栈 的 SOCKET 请求 (规范 §5.2/§5.3) */
+    /* 主端点: 应用→协议栈 的 SOCKET 请求 (规范 §5.2/§5.3)
+     * 由内核创建并经 SYS_CAP_GET(role 11) 发放 */
     {
-        long long r = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
-        if (r <= 0) {
+        long long r = sys_call(SYS_CAP_GET, (long long)11, 0, 0, 0);
+        if (r <= 0 || r == (long long)-1) {
             sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS NO MAIN EP\n", 15, 0);
             goto out;
         }
@@ -375,6 +392,10 @@ void netstack_main(void)
         /* socket 服务: 非阻塞收主端点的请求 */
         {
             unsigned long long len_out = 0;
+            if (c->skip_recv) {
+                c->skip_recv = 0;
+                sys_call(SYS_YIELD, 0, 0, 0, 0);
+            } else {
             unsigned int cap_out = 0;
             long long r;
             {
@@ -486,6 +507,23 @@ void netstack_main(void)
                 } else if (op == NS_OP_STATUS) {
                     /* 链路与地址配置状态 (规范 §5.3) */
                     value = 0x00000001; /* 链路 up */
+                } else if (op == NS_OP_DATA) {
+                    /* 数据面 (规范 §5.4 环的 IPC 承载):
+                     * 应用→栈: arg0 = socket 端点, 消息体 = 数据 */
+                    int i;
+                    for (i = 0; i < NS_SOCK_MAX; i++) {
+                        if (c->socks[i].used && c->socks[i].ep == arg0) {
+                            unsigned int dlen = len_out > 4 ? len_out - 4 : 0;
+                            if (dlen > 0 && dlen <= 512) {
+                                status = net_tcp_send(&c->socks[i].pcb,
+                                                     c->msg + 4, (unsigned short)dlen);
+                            } else {
+                                status = -22;
+                            }
+                            break;
+                        }
+                    }
+                    if (i == NS_SOCK_MAX) status = -9;
                 } else {
                     status = -22; /* EINVAL */
                 }
@@ -501,6 +539,8 @@ void netstack_main(void)
 
                 sys_call(SYS_IPC_SEND, (long long)c->main_ep,
                          (long long)(unsigned long long)resp, 48, 0);
+                c->skip_recv = 1;  /* 应答回发, 跳过下一轮收防自激 */
+            }
             }
         }
 
@@ -511,6 +551,25 @@ void netstack_main(void)
                 sys_call(SYS_SLEEP, 1, 0, 0, 0);
             } else {
                 sys_call(SYS_YIELD, 0, 0, 0, 0);
+            }
+        }
+
+        /* 数据面: 栈→应用 把 rx_buf 新数据经 socket 端点推送 (规范 §5.4) */
+        {
+            int i;
+            for (i = 0; i < NS_SOCK_MAX; i++) {
+                if (c->socks[i].used && c->socks[i].pcb.rx_len > 0) {
+                    unsigned char dp[528];
+                    unsigned short dlen = c->socks[i].pcb.rx_len;
+                    dp[0] = (unsigned char)(NS_OP_DATA & 0xFF);
+                    dp[1] = (unsigned char)((NS_OP_DATA >> 8) & 0xFF);
+                    dp[2] = (unsigned char)((NS_OP_DATA >> 16) & 0xFF);
+                    dp[3] = (unsigned char)((NS_OP_DATA >> 24) & 0xFF);
+                    memcpy(dp + 4, c->socks[i].pcb.rx_buf, dlen);
+                    sys_call(SYS_IPC_SEND, (long long)c->socks[i].ep,
+                             (long long)(unsigned long long)dp, 4 + dlen, 0);
+                    c->socks[i].pcb.rx_len = 0;
+                }
             }
         }
     }
