@@ -119,7 +119,8 @@ pub extern "C" fn _start() -> ! {
     let name: [u8; 7] = [b's', b'v', b'c', b'm', b'g', b'r', 0u8];
     let empty: [u8; 1] = [0u8];
     let tok_spawn = cap_get(3); // SPAWN 能力
-    let tok_ready = cap_get(4); // READY 端点
+    let tok_fs_ready = cap_get(10); // fs READY 端点 (引导表第 1 项)
+    let tok_ready = cap_get(4); // svcmgr READY 端点 (引导表第 2 项)
 
     // 接收缓冲（规范 §10：来自 SYS_BRK）
     let region = brk(BRK_SIZE);
@@ -134,7 +135,43 @@ pub extern "C" fn _start() -> ! {
     let len_ptr = region.wrapping_add(48) as *mut u64;
     let cap_ptr = region.wrapping_add(56) as *mut u32;
 
-    // 启动 svcmgr
+    // ---- 引导表第 1 项: fs ----
+    // 规范 §4: fs 必须排在 svcmgr 之前。mfs.bin 由内核直接 spawn,
+    // 内核就绪后向 init 的 fs 端点发 READY, init 据此判定 fs 已就绪。
+    let mut fs_ready = false;
+    let mut fr = 0u32;
+    while fr < READY_TIMEOUT_ROUNDS {
+        unsafe {
+            core::ptr::write(len_ptr, 0u64);
+            core::ptr::write(cap_ptr, 0u32);
+        }
+        if ipc_recv_nb(tok_fs_ready, buf, len_ptr, cap_ptr) == 0 {
+            fs_ready = true;
+            break;
+        }
+        sleep(10);
+        fr = fr.wrapping_add(1);
+    }
+    let fs_len = unsafe { core::ptr::read(len_ptr) };
+    let fs_op = unsafe { core::ptr::read(buf) };
+    let fs_ok = fs_ready && fs_len >= 4 && fs_op == 1;
+    let fs_msg: [u8; 6] = if fs_ok {
+        [b'F', b'S', b' ', b'O', b'K', b' ']
+    } else {
+        [b'F', b'S', b' ', b'E', b'R', b' ']
+    };
+    write_out(7, &fs_msg);
+
+    // fs 未就绪: 不启动 svcmgr (规范 §4 硬顺序), 报错误后保活
+    if !fs_ok {
+        let msg: [u8; 6] = [b'I', b'N', b'I', b'T', b' ', b'E'];
+        write_out(6, &msg);
+        loop {
+            sleep(100);
+        }
+    }
+
+    // ---- 引导表第 2 项: svcmgr ----
     let rsp0: u64;
     unsafe { asm!("mov {}, rsp", out(reg) rsp0) };
     let slot = spawn(tok_spawn, name.as_ptr(), empty.as_ptr(), 0);
@@ -157,7 +194,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // 等 READY（规范 §5.3：带超时）
+    // 等 svcmgr READY（规范 §5.3：带超时）
     let mut got = false;
     let mut rounds = 0u32;
     while rounds < READY_TIMEOUT_ROUNDS {

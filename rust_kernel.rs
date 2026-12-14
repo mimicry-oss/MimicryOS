@@ -1078,6 +1078,8 @@ extern "C" {
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
     fn init_ready_ep_set(c: u32);
+    fn init_fs_ready_ep() -> u32;
+    fn init_fs_ready_ep_set(c: u32);
     fn init_req_ep() -> u32;
     fn init_req_ep_set(c: u32);
     fn init_task_cap() -> u32;
@@ -2015,6 +2017,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
+                10 => init_fs_ready_ep(),
                 8 => init_req_ep(),
                 9 => init_task_cap(),
                 _ => 0,
@@ -2269,6 +2272,10 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             *used.add(3) = true;
             *used.add(4) = true;
         }
+        // init 的 fs READY 端点 (规范 §4: 引导表第 1 项 fs 先就绪)
+        // 内核直接 spawn mfs.bin, 就绪后由内核向此端点发 READY,
+        // init 据此判定 fs 已就绪, 再启动 svcmgr。
+        init_fs_ready_ep_set(rust_ep_create(0));
         // init 的 READY 端点 (规范 I5): 动态创建一条通道, 令牌经 SYS_CAP_GET(4)
         // 交给 init, 也写进 svcmgr 令牌页让其回送 READY。
         init_ready_ep_set(rust_ep_create(0));
@@ -2457,6 +2464,21 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             if ilen > 0 {
                 // spawn_elf_image 直接从包装缓冲装载, 不读 tmpfs。
                 spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
+                // 规范 §4: fs 是引导表第 1 项, 必须在 svcmgr 之前就绪。
+                // mfs.bin 由内核直接 spawn (预编译平坦二进制, init 无法经
+                // SYS_SPAWN 拉起), 内核在这里代它向 init 的 fs 端点发 READY。
+                {
+                    let tok = init_fs_ready_ep();
+                    if tok != 0 {
+                        if let Some((cid, _)) = unsafe { ep_channel(tok) } {
+                            let mut req = [0u8; 48];
+                            unsafe {
+                                *(req.as_mut_ptr() as *mut u32) = 1u32; // op = READY
+                            }
+                            unsafe { chan_send_to(cid, &req, 0); }
+                        }
+                    }
+                }
             }
             // 把 NASM 写的 svcmgr 包装成 tmpfs ELF，供 init 用 SYS_SPAWN 拉起。
             // READY 端点令牌由 svcmgr 自己经 SYS_CAP_GET(4) 取, 不再依赖固定令牌页。

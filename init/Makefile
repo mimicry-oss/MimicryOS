@@ -1,6 +1,6 @@
 # init 的 Ring3 平坦二进制（Rust no_std）
 RUSTC ?= rustc
-LD ?= x86_64-linux-gnu-ld
+LD = ld.lld
 OBJCOPY ?= x86_64-linux-gnu-objcopy
 
 all: init.bin
