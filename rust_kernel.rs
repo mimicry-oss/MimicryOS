@@ -683,10 +683,10 @@ pub extern "C" fn rust_snap_call(op: u16, arg0: u32, out: *mut u8) -> i32 {
     if tok == 0 {
         return -1;
     }
-    let mut req = [0u8; 28];
+    // 完整 48 字节 mfs_req (规范 9.1): 28B 头 + 24B inline_buf 清零
+    let mut req = [0u8; 48];
     unsafe {
         let d = req.as_mut_ptr();
-        // mfs_req: op u16, fd u16, off u32, len u32, arg0 u32, arg1 u32, shm_off u32
         core::ptr::write(d as *mut u16, op);
         core::ptr::write(d.add(2) as *mut u16, 0u16);
         core::ptr::write(d.add(4) as *mut u32, 0u32);
@@ -695,7 +695,7 @@ pub extern "C" fn rust_snap_call(op: u16, arg0: u32, out: *mut u8) -> i32 {
         core::ptr::write(d.add(16) as *mut u32, 0u32);
         core::ptr::write(d.add(20) as *mut u32, 0u32);
     }
-    if rust_ipc_send(tok, req.as_ptr(), 28, 0) != 0 {
+    if rust_ipc_send(tok, req.as_ptr(), 48, 0) != 0 {
         return -2;
     }
     let (cid, _) = match unsafe { ep_channel(tok) } {
@@ -704,22 +704,17 @@ pub extern "C" fn rust_snap_call(op: u16, arg0: u32, out: *mut u8) -> i32 {
     };
     let mut len_out = 0u64;
     let mut cap_out = 0u32;
-    let mut resp = [0u8; 28];
-    // recv 非阻塞: 服务端要等下一个 tick 才被调度处理, 自旋重试等应答。
-    // timer tick 会抢占当前任务, 服务端跑完应答落进队列, 自旋自然收齐。
+    let mut resp = [0u8; 48];
+    // 复用 userland6 已验证策略 (目标机 SNAP OK): 非阻塞轮询 + 10ms 睡眠。
     let mut got = false;
-    let mut spin = 0u32;
-    // [fix] 单通道 IPC: 服务端要等下一个 tick 才被调度处理请求,
-    // 自旋等不到应答 — 周期性 SYS_SLEEP 让出 CPU, 服务跑完应答落进队列。
-    while spin < 40000000u32 {
-        spin += 1;
-        if spin % 200000 == 0 {
-            unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
-        }
+    let mut tries = 0u32;
+    while tries < 200u32 {
+        tries += 1;
         if rust_ipc_recv_ch(cid, resp.as_mut_ptr(), &mut len_out, &mut cap_out) == 0 {
             got = true;
             break;
         }
+        unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
     }
     if !got {
         return -4;
@@ -1684,12 +1679,16 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 f.rax = 0;
                 return 0;
             }
-            // 通道空: 登记该通道的等待者, 阻塞, 切走
+            // 通道空: 登记该通道的等待者, 阻塞, 切走。
+            // [fix] 返回失败 (u64::MAX) 而非 0: 唤醒意味着"可能有消息"而非
+            // "缓冲已填好"。返回 0 会让调用方拿到假成功 + 陈旧缓冲区,
+            // 处理垃圾数据 (MFS 服务端的 EINVAL 应答即由此来)。
+            // 调用方见到失败重试 recv, 此时消息在队列 → 真成功, 缓冲真填好。
             let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
             let w = core::ptr::addr_of_mut!(CHAN_WAITER) as *mut usize;
             *w.add(cid) = (*s).cur_index();
             (*s).block_cur();
-            f.rax = 0;
+            f.rax = u64::MAX;
             return rust_schedule(frame as u64);
         }
         // 29 = SYS_IPC_RECV_NB: 非阻塞收。通道空立即返回 u64::MAX, 不挂起。
