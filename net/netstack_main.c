@@ -26,6 +26,8 @@
 #define SYS_SLEEP     14
 #define SYS_BRK       15
 #define SYS_CAP_GET   27
+#define SYS_EP_CREATE 28
+#define SYS_VMO_CREATE 9
 #define SYS_EXIT      60
 
 /* fd15 -> 屏幕第 32 行 (专用行, 不与网卡驱动 fd5/行22、快照客户端 fd13/行30 抢) */
@@ -159,7 +161,32 @@ static inline long long sys_call(long long nr, long long a1, long long a2,
     return ret;
 }
 
+#ifndef NULL
+#define NULL ((void*)0)
+#endif
+
 /* ---- 全局状态 (不依赖 .bss: 全部由 SYS_BRK 申请) ---- */
+/* ---- socket 服务 (规范 §5.2/§5.3) ---- */
+#define NS_SOCK_MAX 4
+#define NS_MSG_OP   0
+#define NS_MSG_TAG  4
+#define NS_MSG_ARG0 8
+#define NS_MSG_ARG1 12
+#define NS_MSG_IPV4 16
+#define NS_MSG_PORT 20
+#define NS_MSG_FLAGS 22
+#define NS_OP_SOCKET  1
+#define NS_OP_CONNECT 2
+#define NS_OP_CLOSE   4
+#define NS_OP_STATUS  5
+
+struct ns_socket {
+    net_tcp_pcb  pcb;
+    unsigned int ep;        /* 应用持有的套接字端点 */
+    unsigned int vmo;       /* 共享内存环 (规范 §5.4) */
+    int          used;
+};
+
 struct netstack_ctx {
     net_stack      stack;          /* 协议栈核心 */
     unsigned char  frame_buf[FRAME_BUF_MAX];  /* 收帧缓冲 */
@@ -168,6 +195,8 @@ struct netstack_ctx {
     net_msg        out_msgs[NET_FRAME_MAX_MSGS]; /* 发送分片 */
     unsigned int   tx_ep;          /* 协议栈→驱动 端点 */
     unsigned int   rx_ep;          /* 驱动→协议栈 端点 */
+    unsigned int   main_ep;        /* 应用→协议栈 主端点 (SOCKET 请求) */
+    struct ns_socket socks[NS_SOCK_MAX]; /* 已创建的套接字 */
     unsigned int   rx_len;         /* 重组中的帧长 */
     unsigned int   rx_seen_start;  /* 重组状态 */
     unsigned long long tick;       /* 时间源 */
@@ -331,13 +360,158 @@ void netstack_main(void)
 
     sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
 
-    /* 主循环: 收帧并驱动协议栈 (规范 §7.1: 循环必须让出 CPU) */
+    /* 主端点: 应用→协议栈 的 SOCKET 请求 (规范 §5.2/§5.3) */
+    {
+        long long r = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
+        if (r <= 0) {
+            sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS NO MAIN EP\n", 15, 0);
+            goto out;
+        }
+        c->main_ep = (unsigned int)(unsigned long long)r;
+    }
+
+    /* 主循环: socket 服务 + 协议栈轮询 (规范 §7.1: 循环必须让出 CPU) */
     for (;;) {
-        int handled = net_stack_poll(&c->stack);
-        if (handled == 0) {
-            sys_call(SYS_SLEEP, 1, 0, 0, 0);
-        } else {
-            sys_call(SYS_YIELD, 0, 0, 0, 0);
+        /* socket 服务: 非阻塞收主端点的请求 */
+        {
+            unsigned long long len_out = 0;
+            unsigned int cap_out = 0;
+            long long r;
+            {
+                register long long cap_ptr __asm__("r8") =
+                    (long long)(unsigned long long)&cap_out;
+                __asm__ volatile (
+                    "int $0x80"
+                    : "=a"(r)
+                    : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)c->main_ep),
+                      "S"((long long)(unsigned long long)c->msg),
+                      "d"((long long)(unsigned long long)&len_out),
+                      "r"(cap_ptr)
+                    : "%rcx", "%r11", "memory");
+            }
+            if (r == 0 && len_out >= 4) {
+                unsigned int op = (unsigned int)c->msg[0]
+                    | ((unsigned int)c->msg[1] << 8)
+                    | ((unsigned int)c->msg[2] << 16)
+                    | ((unsigned int)c->msg[3] << 24);
+                unsigned int tag = (unsigned int)c->msg[4]
+                    | ((unsigned int)c->msg[5] << 8)
+                    | ((unsigned int)c->msg[6] << 16)
+                    | ((unsigned int)c->msg[7] << 24);
+                unsigned int flags = (unsigned int)c->msg[22]
+                    | ((unsigned int)c->msg[23] << 8);
+                unsigned int arg0 = (unsigned int)c->msg[8]
+                    | ((unsigned int)c->msg[9] << 8)
+                    | ((unsigned int)c->msg[10] << 16)
+                    | ((unsigned int)c->msg[11] << 24);
+                unsigned int arg1 = (unsigned int)c->msg[12]
+                    | ((unsigned int)c->msg[13] << 8)
+                    | ((unsigned int)c->msg[14] << 16)
+                    | ((unsigned int)c->msg[15] << 24);
+                unsigned int ipv4 = (unsigned int)c->msg[16]
+                    | ((unsigned int)c->msg[17] << 8)
+                    | ((unsigned int)c->msg[18] << 16)
+                    | ((unsigned int)c->msg[19] << 24);
+                unsigned int port = (unsigned int)c->msg[20]
+                    | ((unsigned int)c->msg[21] << 8);
+
+                /* 应答 (规范 §5.3: 48B, op@0 status@4 tag@8 value@12) */
+                unsigned char resp[48];
+                memset(resp, 0, 48);
+                resp[0] = (unsigned char)(op & 0xFF);
+                resp[1] = (unsigned char)((op >> 8) & 0xFF);
+                resp[2] = (unsigned char)((op >> 16) & 0xFF);
+                resp[3] = (unsigned char)((op >> 24) & 0xFF);
+                resp[4] = 0; resp[5] = 0; resp[6] = 0; resp[7] = 0; /* status = 0 */
+                resp[8] = (unsigned char)(tag & 0xFF);
+                resp[9] = (unsigned char)((tag >> 8) & 0xFF);
+                resp[10] = (unsigned char)((tag >> 16) & 0xFF);
+                resp[11] = (unsigned char)((tag >> 24) & 0xFF);
+
+                unsigned int status = 0;
+                unsigned int value = 0;
+
+                if (op == NS_OP_SOCKET) {
+                    /* 创建套接字 (规范 §5.3): flags 位0 = TCP */
+                    int i;
+                    for (i = 0; i < NS_SOCK_MAX; i++) {
+                        if (!c->socks[i].used) {
+                            net_tcp_init(&c->socks[i].pcb, NULL, NULL,
+                                        0, 0, 0, plat_send_frame, c);
+                            {
+                                long long er = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
+                                if (er > 0) c->socks[i].ep = (unsigned int)(unsigned long long)er;
+                                else { status = -12; break; }
+                            }
+                            {
+                                long long vr = sys_call(SYS_VMO_CREATE, 4, 0, 0, 0);
+                                if (vr > 0) c->socks[i].vmo = (unsigned int)(unsigned long long)vr;
+                                else { status = -12; break; }
+                            }
+                            c->socks[i].used = 1;
+                            value = c->socks[i].ep;
+                            break;
+                        }
+                    }
+                    if (i == NS_SOCK_MAX) status = -12; /* ENOMEM */
+                } else if (op == NS_OP_CONNECT) {
+                    /* TCP 连接 (规范 §5.3) */
+                    int i;
+                    for (i = 0; i < NS_SOCK_MAX; i++) {
+                        if (c->socks[i].used && c->socks[i].ep == arg0) {
+                            {
+                                unsigned char ipb[4];
+                                ipb[0] = (unsigned char)(ipv4 & 0xFF);
+                                ipb[1] = (unsigned char)((ipv4 >> 8) & 0xFF);
+                                ipb[2] = (unsigned char)((ipv4 >> 16) & 0xFF);
+                                ipb[3] = (unsigned char)((ipv4 >> 24) & 0xFF);
+                                memcpy(c->socks[i].pcb.remote_ip, ipb, 4);
+                            }
+                            c->socks[i].pcb.remote_port = port;
+                            status = net_tcp_connect(&c->socks[i].pcb, plat_now(c));
+                            break;
+                        }
+                    }
+                    if (i == NS_SOCK_MAX) status = -9; /* EBADF */
+                } else if (op == NS_OP_CLOSE) {
+                    int i;
+                    for (i = 0; i < NS_SOCK_MAX; i++) {
+                        if (c->socks[i].used && c->socks[i].ep == arg0) {
+                            net_tcp_close(&c->socks[i].pcb);
+                            c->socks[i].used = 0;
+                            break;
+                        }
+                    }
+                    if (i == NS_SOCK_MAX) status = -9;
+                } else if (op == NS_OP_STATUS) {
+                    /* 链路与地址配置状态 (规范 §5.3) */
+                    value = 0x00000001; /* 链路 up */
+                } else {
+                    status = -22; /* EINVAL */
+                }
+
+                resp[4] = (unsigned char)(status & 0xFF);
+                resp[5] = (unsigned char)((status >> 8) & 0xFF);
+                resp[6] = (unsigned char)((status >> 16) & 0xFF);
+                resp[7] = (unsigned char)((status >> 24) & 0xFF);
+                resp[12] = (unsigned char)(value & 0xFF);
+                resp[13] = (unsigned char)((value >> 8) & 0xFF);
+                resp[14] = (unsigned char)((value >> 16) & 0xFF);
+                resp[15] = (unsigned char)((value >> 24) & 0xFF);
+
+                sys_call(SYS_IPC_SEND, (long long)c->main_ep,
+                         (long long)(unsigned long long)resp, 48, 0);
+            }
+        }
+
+        /* 协议栈轮询 */
+        {
+            int handled = net_stack_poll(&c->stack);
+            if (handled == 0) {
+                sys_call(SYS_SLEEP, 1, 0, 0, 0);
+            } else {
+                sys_call(SYS_YIELD, 0, 0, 0, 0);
+            }
         }
     }
 
