@@ -184,7 +184,7 @@ struct Bootboot {
 const MMAP_FREE: u64 = 1;
 
 // 1<<19 = 524288 帧 = 2GB，QEMU -m 1024M 只需 ~262144 帧；原 1<<20 的 128KB 位图是 .bss 里最大的一块
-const MAX_FRAMES: usize = 1 << 19;
+const MAX_FRAMES: usize = 1 << 18; // 256K 帧 = 1GB, QEMU -m 1024M 内
 const BM_WORDS: usize = MAX_FRAMES / frame::WORD_BITS;
 
 static mut FRAME_BITMAP: [u64; BM_WORDS] = [0; BM_WORDS];
@@ -1381,6 +1381,35 @@ unsafe fn spawn_netstack_app() -> u64 {
     }
 }
 
+const DL_RUN: u64 = 0x0050_0000;
+const DL_STACK: u64 = 0x0054_0000;
+const DL_BIN: &[u8] = include_bytes!("pkg/dl_main.bin");
+const DL_LEN: usize = DL_BIN.len();
+
+#[no_mangle]
+#[used]
+#[link_section = ".dl_blob"]
+pub static DL_BLOB: [u8; DL_LEN] = *include_bytes!("pkg/dl_main.bin");
+
+unsafe fn spawn_dl_app() -> u64 {
+    let blob: &[u8] = &DL_BLOB;
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    patch_user_region(DL_RUN);
+    patch_user_region(DL_STACK - 8);
+    let dst: *mut u8 = DL_RUN as *mut u8;
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(DL_RUN, DL_STACK) {
+        Some(i) => {
+            (*s).set_irq_top(i, irq_top_for(i));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
 unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     let dbg = core::ptr::addr_of_mut!(SPAWN_DBG);
     *dbg = 0;
@@ -1681,7 +1710,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断),
         // fd13→行30 / fd14→行31 (快照客户端),
         // fd15→行32 (协议栈服务)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 15 {
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 16 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1697,6 +1726,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 13 => 30,
                 14 => 31,
                 15 => 32,
+                16 => 33,   // 包管理器下载进程 (规范 §3)
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2342,6 +2372,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         spawn_mfs_app(); // ring3 MFS 服务
         spawn_netdrv_app(); // ring3 网卡驱动服务 (网络规范 §2)
         spawn_netstack_app(); // ring3 协议栈服务 (网络规范 §2, 依赖帧通道)
+        spawn_dl_app(); // 包管理器下载进程 (规范 §3: 只取数据, 不写 store)
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
