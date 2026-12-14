@@ -190,6 +190,14 @@ kbdrv_irq1:
     jae .done
     cmp edx, KM_LEN
     jae .done
+    ; QEMU sendkey 在 ASDF/ZXCV 行发送的扫描码比 PS/2 Set 1 大 1
+    ; (a→0x1E, n→0x31 等), 而 QWERTY 行与数字行正常。查表前修正。
+    cmp edx, 0x1e
+    jb .nofix
+    cmp edx, 0x32
+    ja .nofix
+    dec edx
+.nofix:
     mov eax, [rel kb_shift] ; shift/caps 异或选表
     xor eax, [rel kb_caps]
     test eax, eax
