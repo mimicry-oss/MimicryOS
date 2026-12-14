@@ -457,8 +457,14 @@ void netstack_main(void)
                     int i;
                     for (i = 0; i < NS_SOCK_MAX; i++) {
                         if (!c->socks[i].used) {
-                            net_tcp_init(&c->socks[i].pcb, NULL, NULL,
-                                        0, 0, 0, plat_send_frame, c);
+                            {
+                                /* net_tcp_init 无条件拷贝 local_ip/remote_ip 各 4 字节,
+                                 * 不能传 NULL (会触发 CR2=0 页错误)。用配置 IP
+                                 * 与零地址初始化, CONNECT 时再填真实对端。 */
+                                unsigned char zero_ip[4] = {0, 0, 0, 0};
+                                net_tcp_init(&c->socks[i].pcb, CFG_IP, zero_ip,
+                                            0, 0, plat_rand(c), plat_send_frame, c);
+                            }
                             {
                                 long long er = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
                                 if (er > 0) c->socks[i].ep = (unsigned int)(unsigned long long)er;

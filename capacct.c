@@ -14,7 +14,8 @@ static unsigned int hwcap_io_h;
 static unsigned int netdrv_ep_c;
 static unsigned int netstack_ep_c;
 static unsigned int netstack_sock_main_c;
-static unsigned int dl_ep_v;   /* 帧通道 TX 方向: 协议栈→驱动 */
+static unsigned int dl_ep_v;
+static unsigned int unpack_ep_v;   /* 帧通道 TX 方向: 协议栈→驱动 */
 static unsigned int init_spawn_c;
 static unsigned int init_ready_ep_c;
 static unsigned int init_fs_ready_ep_c;
@@ -40,6 +41,8 @@ unsigned int netstack_sock_main(void) { return netstack_sock_main_c; }
 void netstack_sock_main_set(unsigned int c) { netstack_sock_main_c = c; }
 unsigned int dl_ep(void) { return dl_ep_v; }
 void dl_ep_set(unsigned int c) { dl_ep_v = c; }
+unsigned int unpack_ep(void) { return unpack_ep_v; }
+void unpack_ep_set(unsigned int c) { unpack_ep_v = c; }
 unsigned int payload_token(void) { return payload_tok; }
 void payload_token_set(unsigned int c) { payload_tok = c; }
 unsigned int payload2_token(void) { return payload2_tok; }
