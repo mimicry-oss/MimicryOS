@@ -116,10 +116,14 @@ netdrv/netdrv.bin: netdrv/netdrv.S
 
 # 协议栈服务进程 (C): 平坦二进制, 网络规范 §8
 net/netstack.bin: net/netstack_main.c net/stack.c net/eth.c net/tcp.c net/dns.c net/frame.c net/netstack.ld net/build_netstack.sh
-pkg/dl_main.bin: pkg/dl_main.c pkg/dl_main.ld pkg/build_dl.sh
-pkg/vf_main.bin: pkg/vf_main.c pkg/vf_main.ld pkg/build_vf.sh
 	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh net/build_netstack.sh
+
+# 包管理器下载进程 (C): 平坦二进制, 包管理器规范 §3
+pkg/dl_main.bin: pkg/dl_main.c pkg/dl_main.ld pkg/build_dl.sh
 	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_dl.sh
+
+# 包管理器验证进程 (C): 平坦二进制, 包管理器规范 §3
+pkg/vf_main.bin: pkg/vf_main.c pkg/vf_main.ld pkg/build_vf.sh
 	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_vf.sh
 
 # init 用户态引导程序 (Rust no_std): 平坦二进制, init 规范 §10。
