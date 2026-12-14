@@ -661,6 +661,13 @@ void shell(void) {
             fb_putpixel(cursor_x * 9 + i, cursor_y * 17 + 16, 0x000000);
         }
         
+        // 普通可打印字符: 加进命令行并回显 (键盘输入链路的最后一环)
+        if (c >= 32 && c < 127 && pos < 255) {
+            cmd[pos++] = c;
+            fb_putchar(cursor_x, cursor_y, c, 0xFFFFFF);
+            cursor_x++;
+        }
+        
         if (c == '\n' || c == '\r') {
             cmd[pos] = '\0';
             

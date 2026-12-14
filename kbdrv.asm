@@ -12,14 +12,14 @@ section .data
 ; set1 make → ASCII, 索引 = 扫描码, 共 60 项 (与 C keymap 逐项一致)
 keymap:  db 0,27,'1','2','3','4','5','6','7','8','9','0','-','=',8
          db 9,'q','w','e','r','t','y','u','i','o','p','[',']',13
-         db 0,'a','s','d','f','g','h','j','k','l',';',39,96
-         db 0,92,'z','x','c','v','b','n','m',',','.','/',0
-         db '*',0,' ',0
+         db 'a','s','d','f','g','h','j','k','l',';',39,96,92
+         db 0,'z','x','c','v','b','n','m',',','.','/',0
+         db 0,'*',0,' ',0
 keymap_shift: db 0,27,'!','@','#','$','%','^','&','*','(',')','_','+',8
-         db 9,'Q','W','E','R','T','Y','U','I','O','P','{','}',13
-         db 0,'A','S','D','F','G','H','J','K','L',':',34,126
-         db 0,'|','Z','X','C','V','B','N','M','<','>','?',0
-         db '*',0,' ',0
+              db 9,'Q','W','E','R','T','Y','U','I','O','P','{','}',13
+              db 'A','S','D','F','G','H','J','K','L',':',34,126,124
+              db 0,'Z','X','C','V','B','N','M','<','>','?',0
+              db 0,'*',0,' ',0
 KM_LEN equ keymap_shift - keymap
 
 section .bss
@@ -38,9 +38,6 @@ global kb_cfg_read
 global kb_cfg_write
 kb_cfg_read:  resd 1       ; 自证: init 读到的 8042 配置字节
 kb_cfg_write: resd 1       ; 自证: init 写回的 8042 配置字节
-kb_dbg_cnt:  resd 1          ; [debug] 中断计数
-kb_dbg_col:  resd 1          ; [debug] 调试列
-
 section .text
 
 global kbdrv_init
@@ -49,25 +46,6 @@ global kbdrv_take
 extern idt_set_gate
 
 ; ---------------- 初始化: 换 33 号门 + 放行 IRQ1 + 8042 中断使能 ----------------
-; [debug] 在固定列写一个字节 (fb 基址 0xED000000, stride 4096)
-fb_dbg_put:
-    ; dl = 字节, ecx = 列 → 写到 0xED000000 + 0x10000 + col*4096
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    movzx eax, dl
-    mov rsi, 0xED000000
-    add rsi, 0x00010000          ; 行 16 (16*4096)
-    imul ecx, 4096
-    add rsi, rcx
-    mov byte [rsi], al
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    ret
-
 kbdrv_init:
     mov edi, 33
     mov rsi, strict qword kbdrv_irq1
@@ -139,16 +117,6 @@ kbdrv_irq1:
     push rax
     push rcx
     push rdx
-
-    ; [debug] 中断是否触发: 在屏幕第 29 行写一个递增的点
-    mov al, byte [rel kb_dbg_cnt]
-    add al, 1
-    mov byte [rel kb_dbg_cnt], al
-    movzx eax, al
-    movzx edx, byte [rel kb_dbg_col]
-    add dl, 1
-    mov byte [rel kb_dbg_col], dl
-    call fb_dbg_put
 
     xor eax, eax
     in al, 0x60             ; al = 扫描码
