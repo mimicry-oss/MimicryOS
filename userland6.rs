@@ -22,7 +22,8 @@ const SYS_SLEEP: u64 = 14;
 const SYS_YIELD: u64 = 12;
 
 /// 客户端端点令牌页（内核写）
-const MFSCLI_TOKEN: u64 = 0x003F_F00C;
+// 独立的客户端应答通道令牌页 (内核网关负责把服务端应答转到这里)
+const MFSCLI_TOKEN: u64 = 0x003F_F010;
 
 /// mfs_req 操作码（见 mfs/mfs.h）
 const MFS_IPC_SNAP_CREATE: u16 = 0x20;
@@ -35,9 +36,9 @@ const REQ_SIZE: usize = 28;
 /// mfs_resp 布局（40 字节）：status:i32 value:u32 inline[40]
 const RESP_SIZE: usize = 8;
 
-/// IPC 消息总长 48 字节：cap:u32 + len:u16 + data[44]
+/// IPC 消息总长 48 字节, 载荷即 mfs_req / mfs_resp 本身 (内核原样拷贝,
+/// 不带任何头 —— 服务端读 msg[0] 作为 op)。
 const MSG_SIZE: usize = 48;
-const MSG_DATA_OFF: usize = 6;
 
 /// 客户端任务的独立内核栈 (每任务一条, 避免中断栈互相踩)
 static mut SNAP_STACK: [u8; 4096] = [0; 4096];
@@ -106,11 +107,8 @@ fn draw_row(fd: u64, s: &[u8]) {
 fn build_msg(op: u16, arg0: u32, msg: &mut [u8; MSG_SIZE]) {
     unsafe {
         let p = msg.as_mut_ptr();
-        // cap:u32 = 0
-        core::ptr::write(p as *mut u32, 0u32);
-        // len:u16 = REQ_SIZE
-        core::ptr::write(p.add(4) as *mut u16, REQ_SIZE as u16);
-        let d = p.add(MSG_DATA_OFF);
+        // 裸 mfs_req: op 在字节 0 (服务端 req.op = msg[0] | msg[1]<<8)
+        let d = p;
         // mfs_req: op u16, fd u16, off u32, len u32, arg0 u32, arg1 u32, shm_off u32
         core::ptr::write(d as *mut u16, op);
         core::ptr::write(d.add(2) as *mut u16, 0u16);
@@ -135,7 +133,18 @@ fn snap_call(op: u16, arg0: u32, resp: &mut [u8; MSG_SIZE]) -> i32 {
     }
     let mut req = [0u8; MSG_SIZE];
     build_msg(op, arg0, &mut req);
-    if ipc_send(tok, req.as_ptr(), MSG_SIZE as u64) != 0 {
+    // 网关同一时刻只放一条在途请求: 返回非 0 表示"忙", 稍后重试
+    let mut st = u64::MAX;
+    let mut t0 = 0u32;
+    while t0 < 200u32 {
+        st = ipc_send(tok, req.as_ptr(), MSG_SIZE as u64);
+        if st == 0 {
+            break;
+        }
+        unsafe { asm!("int 0x80", in("rax") SYS_SLEEP, in("rsi") 10u64, lateout("rax") _) }
+        t0 = t0.wrapping_add(1);
+    }
+    if st != 0 {
         return -2;
     }
     let mut len_out = 0u64;

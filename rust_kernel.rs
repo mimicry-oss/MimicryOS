@@ -617,13 +617,49 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
     if len > ipc::MSG_PAYLOAD {
         return -2;
     }
-    let (cid, chp) = match unsafe { ep_channel(cap) } {
+    let (cid0, _) = match unsafe { ep_channel(cap) } {
         Some(x) => x,
         None => return -3,
     };
     let me = unsafe {
         let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
         (*s).cur_index() as u8
+    };
+    // ---- MFS 请求/应答分离路由 (内核网关) ----
+    // mfs.bin 是预编译产物 (MSVC, 无法本地重建)。它的服务端与客户端原本共用
+    // 一条通道, 于是请求和应答挤在同一个 FIFO 里: 客户端会吃掉自己的请求回显,
+    // 服务端也会收到自己刚发出的应答 (op 无效 → EINVAL, 即 -22)。
+    // 内核在这里做网关, 把两侧拆开:
+    //   客户端通道 --请求--> 服务端通道 S
+    //   服务端通道 S --应答--> 当前在途请求的客户端通道
+    // 同一时刻只放一条在途请求 (MFS_INFLIGHT), 第二个客户端发送返回 -1 让
+    // 调用方重试, 保证应答一定投回发起人。
+    let mut cid = cid0;
+    unsafe {
+        if MFS_SRV_CID != usize::MAX {
+            if cid0 == MFS_CLI_CID || cid0 == MFS_U6_CID {
+                if MFS_INFLIGHT != usize::MAX {
+                    return -1; // 已有在途请求, 调用方稍后重试
+                }
+                MFS_INFLIGHT = cid0;
+                cid = MFS_SRV_CID;
+            } else if cid0 == MFS_SRV_CID {
+                // 通道 S 的令牌只写进了 mfs.bin 的令牌页 (0x3FF008), 客户端
+                // 拿不到它 —— 所以凡是从 S 发出的消息必然是服务端应答,
+                // 无需再靠任务号判定 (任务号一旦对不上, 应答会被当成请求
+                // 投回 S, 服务端收到自己发的应答又回 EINVAL, 无限 -22)。
+                let dst = MFS_INFLIGHT;
+                if dst == usize::MAX {
+                    return 0; // 没有在途请求: 无主应答, 丢弃
+                }
+                MFS_INFLIGHT = usize::MAX;
+                cid = dst;
+            }
+        }
+    }
+    let chp = match unsafe { chan_ptr(cid) } {
+        Some(p) => p,
+        None => return -3,
     };
     let pass = unsafe { mint_passable(send_cap, me) };
     let ch = unsafe { &mut *chp };
@@ -641,6 +677,23 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
         }
         Err(_) => -1,
     }
+}
+
+/// 通道号 → Channel 指针 (网关改道后要按新通道号重取)
+unsafe fn chan_ptr(cid: usize) -> Option<*mut ipc::Channel> {
+    if cid >= NCHAN {
+        return None;
+    }
+    let base = core::ptr::addr_of_mut!(CHAN) as *mut Option<ipc::Channel>;
+    match (*base.add(cid)).as_mut() {
+        Some(ch) => Some(ch as *mut ipc::Channel),
+        None => None,
+    }
+}
+
+/// 清掉 MFS 在途请求标记 (调用方超时后调用, 否则服务端不回包会永久卡住)
+pub extern "C" fn rust_mfs_unlock() {
+    unsafe { MFS_INFLIGHT = usize::MAX; }
 }
 
 /// 内核线程直接往指定通道投递 (翻译器应答用), 唤醒逻辑同上
@@ -683,40 +736,73 @@ pub extern "C" fn rust_snap_call(op: u16, arg0: u32, out: *mut u8) -> i32 {
     if tok == 0 {
         return -1;
     }
-    // 完整 48 字节 mfs_req (规范 9.1): 28B 头 + 24B inline_buf 清零
-    let mut req = [0u8; 48];
-    unsafe {
-        let d = req.as_mut_ptr();
-        core::ptr::write(d as *mut u16, op);
-        core::ptr::write(d.add(2) as *mut u16, 0u16);
-        core::ptr::write(d.add(4) as *mut u32, 0u32);
-        core::ptr::write(d.add(8) as *mut u32, 0u32);
-        core::ptr::write(d.add(12) as *mut u32, arg0);
-        core::ptr::write(d.add(16) as *mut u32, 0u32);
-        core::ptr::write(d.add(20) as *mut u32, 0u32);
-    }
-    if rust_ipc_send(tok, req.as_ptr(), 48, 0) != 0 {
-        return -2;
-    }
     let (cid, _) = match unsafe { ep_channel(tok) } {
         Some(x) => x,
         None => return -3,
     };
-    let mut len_out = 0u64;
-    let mut cap_out = 0u32;
-    let mut resp = [0u8; 48];
-    // 复用 userland6 已验证策略 (目标机 SNAP OK): 非阻塞轮询 + 10ms 睡眠。
-    let mut got = false;
-    let mut tries = 0u32;
-    while tries < 200u32 {
-        tries += 1;
-        if rust_ipc_recv_ch(cid, resp.as_mut_ptr(), &mut len_out, &mut cap_out) == 0 {
-            got = true;
+    // 通道是单一 FIFO, 由 shell / MFS 服务端 / userland6 共享。三个问题:
+    // 1) 残留应答: 其他客户端(userland6)的错误应答可能留在队列, 会先被 shell
+    //    读到 (FIFO), 误判为本次应答。发前把队列里积压的消息清空。
+    // 2) 回显: 发完立刻在同一队列 recv, 会把刚发的请求弹回来, 误判为 st=0。
+    //    必须先让出, 服务端才有机会弹出本请求并回发应答。
+    // 3) 帧: 服务端 memcpy(msg->req) 后 req.op = msg[0], 即载荷第一个字节就是
+    //    op。所以必须组"裸 mfs_req" (op@0), 不带 6 字节 IPC 头。
+    {
+        let mut tmp = [0u8; 48];
+        let mut dl = 0u64;
+        let mut dc = 0u32;
+        while unsafe { rust_ipc_recv_ch(cid, tmp.as_mut_ptr(), &mut dl, &mut dc) } == 0 {}
+    }
+    let mut req = [0u8; 48];
+    unsafe {
+        let d = req.as_mut_ptr();
+        core::ptr::write(d as *mut u16, op);            // op @0 (服务端读 req.op=msg[0])
+        core::ptr::write(d.add(2) as *mut u16, 0u16);   // fd
+        core::ptr::write(d.add(4) as *mut u32, 0u32);   // off
+        core::ptr::write(d.add(8) as *mut u32, 0u32);   // len
+        core::ptr::write(d.add(12) as *mut u32, arg0);  // arg0
+        core::ptr::write(d.add(16) as *mut u32, 0u32);  // arg1
+        core::ptr::write(d.add(20) as *mut u32, 0u32);  // shm_off
+    }
+    // 网关同一时刻只放一条在途请求, 忙时重试
+    let mut sent = false;
+    let mut s_tries = 0u32;
+    while s_tries < 200u32 {
+        s_tries += 1;
+        if rust_ipc_send(tok, req.as_ptr(), 48, 0) == 0 {
+            sent = true;
             break;
         }
         unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
     }
+    if !sent {
+        return -2;
+    }
+    // 让出: 服务端弹出本请求并回发应答, shell 再 recv 才拿到真应答。
+    unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
+    let mut len_out = 0u64;
+    let mut cap_out = 0u32;
+    let mut resp = [0u8; 48];
+    // 非阻塞轮询 + 10ms 睡眠。关键: 通道是共享 FIFO, 弹到的消息可能不是本
+    // 请求的应答 (userland6 的请求回显/串扰)。服务端的 mfs_resp.status 只会是
+    // 0 (成功) 或负数 (errno); 而请求回显的第一字节是 op (正数)。所以只接受
+    // status<=0 的消息作为本请求的应答, status>0 的按他人消息丢弃继续等。
+    let mut got = false;
+    let mut tries = 0u32;
+    while tries < 400u32 {
+        tries += 1;
+        if rust_ipc_recv_ch(cid, resp.as_mut_ptr(), &mut len_out, &mut cap_out) == 0 {
+            let st = unsafe { core::ptr::read_volatile(resp.as_ptr() as *const i32) };
+            if st <= 0 {
+                got = true;
+                break;
+            }
+        }
+        unsafe { core::arch::asm!("int 0x80", in("rax") 14u64, in("rsi") 10u64, options(nostack)); }
+    }
     if !got {
+        // 服务端没回包: 必须释放在途标记, 否则后续客户端会被永久挡住
+        unsafe { MFS_INFLIGHT = usize::MAX; }
         return -4;
     }
     let status = unsafe { core::ptr::read_volatile(resp.as_ptr() as *const i32) };
@@ -752,6 +838,41 @@ pub extern "C" fn rust_ipc_recv_ch(cid: usize, buf: *mut u8, len_out: *mut u64, 
         }
         Err(_) => -1,
     }
+}
+
+/// syscall 层 recv 帧适配。
+/// Rust 客户端 (init/userland): rdx = &len_out (u64*), r8 = &cap_out (u32*)。
+/// MSVC C 桩 (mfs_win.c 附录A): 第 4 参是缓冲区大小 (小整数) 落 rdx,
+/// 第 5 参 &len_out 落 r8 —— 与内核约定正好相反。mfs.bin 为预编译产物,
+/// 这里按帧特征兼容: rdx <= 256 视为 C 桩帧, 长度写入 r8 所指 u64。
+/// 不再写 cap_out (C 侧无此概念), 避免把长度写进用户缓冲区大小字段。
+unsafe fn ipc_recv_syscall(
+    cid: usize,
+    buf: *mut u8,
+    rdx: u64,
+    r8: u64,
+) -> i32 {
+    let c_frame = rdx <= 256;
+    let (len_out, cap_out): (*mut u64, *mut u32) = if c_frame {
+        (r8 as *mut u64, 0 as *mut u32)
+    } else {
+        (rdx as *mut u64, r8 as *mut u32)
+    };
+    // cap_out 为空时用临时变量承接, rust_ipc_recv_ch 总会写它
+    let mut tmp_cap: u32 = 0;
+    let cap_ptr = if cap_out.is_null() { &mut tmp_cap as *mut u32 } else { cap_out };
+    // C 桩帧: 长度由内核填入 r8 所指; 若 r8 也为空, 用临时变量
+    let mut tmp_len: u64 = 0;
+    let len_ptr = if len_out.is_null() { &mut tmp_len as *mut u64 } else { len_out };
+    let r = rust_ipc_recv_ch(cid, buf, len_ptr, cap_ptr);
+    if r == 0 && !cap_out.is_null() {
+        let got = core::ptr::read_volatile(cap_out);
+        if got != 0 {
+            let s2: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            capacct_note(got, (*s2).cur_index() as u8);
+        }
+    }
+    r
 }
 
 #[no_mangle]
@@ -1158,11 +1279,14 @@ unsafe fn spawn_mfs_app() -> u64 {
     core::ptr::write_volatile(MFS_TOKEN as *mut u32, mfs_cap());  // 服务端 TOKEN_ADDR=0x3FF000 (块调用令牌)
     // MFS 服务端自己的 IPC 端点 (令牌页), 客户端端点在 MFSCLI 令牌页
     const MFS_EP_TOKEN: u64 = 0x003F_F008;
-    const MFSCLI_TOKEN: u64 = 0x003F_F00C;
+    const MFSCLI_TOKEN: u64 = 0x003F_F00C;   // shell 客户端
+    const MFS_U6_TOKEN: u64 = 0x003F_F010;   // userland6 快照演示客户端
     patch_user_region(MFS_EP_TOKEN);
     patch_user_region(MFSCLI_TOKEN);
+    patch_user_region(MFS_U6_TOKEN);
     core::ptr::write_volatile(MFS_EP_TOKEN as *mut u32, mfs_ep_srv());
     core::ptr::write_volatile(MFSCLI_TOKEN as *mut u32, mfs_ep_cli());
+    core::ptr::write_volatile(MFS_U6_TOKEN as *mut u32, MFS_U6_TOK);
 
     // 栈离 .data 尾部 (0x40BFE0) 留足 ~460KB 余量, 避免下溢踩数据区
     let stk = 0x48_0000u64;
@@ -1667,15 +1791,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                     return 0;
                 }
             };
-            let cap_out = f.r8 as *mut u32;
-            let r = rust_ipc_recv_ch(cid, f.rsi as *mut u8, f.rdx as *mut u64, cap_out);
+            let r = unsafe { ipc_recv_syscall(cid, f.rsi as *mut u8, f.rdx, f.r8) };
             if r == 0 {
-                // 规范 N6: 消息里带的能力归接收方所有
-                let got = core::ptr::read_volatile(cap_out);
-                if got != 0 {
-                    let s2: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
-                    capacct_note(got, (*s2).cur_index() as u8);
-                }
                 f.rax = 0;
                 return 0;
             }
@@ -1701,18 +1818,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                     return 0;
                 }
             };
-            let cap_out = f.r8 as *mut u32;
-            let r = rust_ipc_recv_ch(cid, f.rsi as *mut u8, f.rdx as *mut u64, cap_out);
-            if r == 0 {
-                let got = core::ptr::read_volatile(cap_out);
-                if got != 0 {
-                    let s2: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
-                    capacct_note(got, (*s2).cur_index() as u8);
-                }
-                f.rax = 0;
-            } else {
-                f.rax = u64::MAX;
-            }
+            let r = unsafe { ipc_recv_syscall(cid, f.rsi as *mut u8, f.rdx, f.r8) };
+            f.rax = if r == 0 { 0 } else { u64::MAX };
             return 0;
         }
         // 12 = YIELD: 主动让出 CPU
@@ -2030,6 +2137,12 @@ extern "C" fn thread_beta() -> ! {
 static mut STACK_C: [u8; 16384] = [0; 16384];
 static mut IPC_COUNT: u32 = 0;
 static mut IPC_SCRATCH: [u8; 64] = [0; 64];
+// MFS 网关: 服务端通道 / 客户端通道 / 在途请求标记 / 服务端任务号
+static mut MFS_SRV_CID: usize = usize::MAX;
+static mut MFS_CLI_CID: usize = usize::MAX;
+static mut MFS_U6_CID: usize = usize::MAX;
+static mut MFS_INFLIGHT: usize = usize::MAX;
+static mut MFS_U6_TOK: u32 = 0;
 static mut CHAN_WAITER: [usize; NCHAN] = [usize::MAX; NCHAN]; // 每通道一个阻塞等待者
 // 规范 N10: 发送方队列满时让出 CPU 并重试 —— 每通道一个阻塞发送者,
 // 接收方消费消息时唤醒, 避免忙等。
@@ -2163,21 +2276,46 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         init_req_ep_set(rust_ep_create(0));
         // init 的 TASK 能力 (规范 I3: init 能终止它启动的任务, SYS_TASK_TERM 需要)
         init_task_cap_set(rust_cap_grant(capability::CAP_TASK, 0));
-        // MFS 文件系统服务的 IPC 端点对 (规范 init §4: fs 在引导表内, 常驻服务):
-        // 一条新通道, 两端各持一个端点能力 —— 服务端端写 MFS 令牌页,
-        // 客户端端写新的 MFSCLI 令牌页, 供用户态快照工具等发起请求。
+        // MFS 文件系统服务的 IPC 端点 (规范 init §4: fs 在引导表内, 常驻服务)。
+        // 请求与应答必须分开, 否则挤在同一个 FIFO 里会互相吃掉:
+        //   通道 S = 服务端收请求 (mfs.bin 从 0x3FF008 读令牌, 并往同一令牌回包)
+        //   通道 C = shell 客户端收应答 (令牌页 0x3FF00C)
+        //   通道 D = userland6 快照演示客户端收应答 (令牌页 0x3FF010)
+        // rust_ipc_send 里的网关负责在 S/C/D 之间搬运, 详见那段注释。
         {
             let e = rust_ep_create(0);
             if e != 0 {
-                let cid = match caps_opt() {
+                let scid = match caps_opt() {
                     Some(c) => match (*c).lookup(e) {
-                        Some((_t, id)) => id,
-                        None => 0,
+                        Some((_t, id)) => id as usize,
+                        None => usize::MAX,
                     },
-                    None => 0,
+                    None => usize::MAX,
                 };
-                mfs_ep_srv_set(e);
-                mfs_ep_cli_set(rust_cap_grant(capability::CAP_ENDPOINT, cid));
+                let e2 = rust_ep_create(0);
+                let ccid = match caps_opt() {
+                    Some(c) => match (*c).lookup(e2) {
+                        Some((_t, id)) => id as usize,
+                        None => usize::MAX,
+                    },
+                    None => usize::MAX,
+                };
+                let e3 = rust_ep_create(0);
+                let u6cid = match caps_opt() {
+                    Some(c) => match (*c).lookup(e3) {
+                        Some((_t, id)) => id as usize,
+                        None => usize::MAX,
+                    },
+                    None => usize::MAX,
+                };
+                if scid != usize::MAX && ccid != usize::MAX && u6cid != usize::MAX {
+                    mfs_ep_srv_set(e);
+                    mfs_ep_cli_set(e2);
+                    MFS_U6_TOK = e3;
+                    MFS_SRV_CID = scid;
+                    MFS_CLI_CID = ccid;
+                    MFS_U6_CID = u6cid;
+                }
             }
         }
         vmo_init(); // 共享内存池上线
