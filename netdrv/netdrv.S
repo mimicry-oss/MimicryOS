@@ -101,7 +101,9 @@ _start:
     mov %r12d, L_tx_ep(%rip)
 
     /* 重组缓冲: 协议栈→驱动 方向拼帧用 (规范: 缓冲区来自 SYS_BRK) */
+    /* [fix] 内核 SYS_BRK 取 rsi!=0 ? rsi : rdi — 残留 rsi 是野卡, 两个都显式设 */
     mov $FRAME_MAX, %edi
+    mov $FRAME_MAX, %esi
     mov $SYS_BRK, %eax
     int $0x80
     cmp $-1, %rax

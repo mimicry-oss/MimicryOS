@@ -2871,16 +2871,44 @@ pub extern "C" fn rust_fault_kill(frame: u64) -> u64 {
         if let Some(p) = (*s).parent_of(me) {
             (*s).wake(p);
         }
-        // 控制台留痕 (故障任务与故障地址)
-        let mut line: [u8; 32] = [0; 32];
-        const PRE: &[u8] = b"[fault] task killed\0";
+        // 控制台留痕: 故障任务 RIP/CR2 (定位用)
+        // 全程裸指针写 (动态索引会触发裸机环境没有的 panic 边界检查)
+        let rip = *(frame as *const u64).add(17);
+        let cr2: u64;
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nostack));
+        }
+        let mut line: [u8; 48] = [0; 48];
+        let lp = line.as_mut_ptr();
+        const PRE: &[u8] = b"[fault] killed rip=\0";
         let mut i = 0usize;
         while i < PRE.len() - 1 {
-            line[i] = PRE[i];
+            unsafe { *lp.add(i) = PRE[i] };
             i += 1;
         }
-        line[i] = 0;
-        fb_print(line.as_ptr());
+        let mut sh = 60i32;
+        while sh >= 0 {
+            let d = ((rip >> sh) & 0xF) as u8;
+            unsafe { *lp.add(i) = if d < 10 { b'0' + d } else { b'a' + (d - 10) } };
+            i += 1;
+            sh -= 4;
+        }
+        const MID: &[u8] = b" cr2=\0";
+        let mut j = 0usize;
+        while j < MID.len() - 1 {
+            unsafe { *lp.add(i) = MID[j] };
+            i += 1;
+            j += 1;
+        }
+        sh = 60i32;
+        while sh >= 0 {
+            let d = ((cr2 >> sh) & 0xF) as u8;
+            unsafe { *lp.add(i) = if d < 10 { b'0' + d } else { b'a' + (d - 10) } };
+            i += 1;
+            sh -= 4;
+        }
+        unsafe { *lp.add(i) = 0 };
+        unsafe { fb_print(line.as_ptr()) };
         rust_schedule(frame)
     }
 }
