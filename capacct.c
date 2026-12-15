@@ -14,6 +14,7 @@ static unsigned int hwcap_io_h;
 static unsigned int netdrv_ep_c;
 static unsigned int netstack_ep_c;
 static unsigned int netstack_sock_main_c;
+static unsigned int ns_srv_ep_v;
 static unsigned int dl_ep_v;
 static unsigned int unpack_ep_v;   /* 帧通道 TX 方向: 协议栈→驱动 */
 static unsigned int init_spawn_c;
@@ -39,6 +40,8 @@ unsigned int netstack_ep(void) { return netstack_ep_c; }
 void netstack_ep_set(unsigned int c) { netstack_ep_c = c; }
 unsigned int netstack_sock_main(void) { return netstack_sock_main_c; }
 void netstack_sock_main_set(unsigned int c) { netstack_sock_main_c = c; }
+unsigned int ns_srv_ep(void) { return ns_srv_ep_v; }
+void ns_srv_ep_set(unsigned int c) { ns_srv_ep_v = c; }
 unsigned int dl_ep(void) { return dl_ep_v; }
 void dl_ep_set(unsigned int c) { dl_ep_v = c; }
 unsigned int unpack_ep(void) { return unpack_ep_v; }

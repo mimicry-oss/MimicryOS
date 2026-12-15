@@ -656,6 +656,25 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
                 cid = dst;
             }
         }
+        // netstack socket 主端点网关 (同 MFS 模式): dl_main 从客户端通道发
+        // 请求 → 路由到服务端通道; netstack 从服务端通道发应答 → 路由回
+        // 在途请求的客户端通道。避免 dl_main 发完立即收时读到自己的回显。
+        if NS_SRV_CID != usize::MAX {
+            if cid0 == NS_CLI_CID {
+                if NS_INFLIGHT != usize::MAX {
+                    return -1; // 已有在途请求, 调用方稍后重试
+                }
+                NS_INFLIGHT = cid0;
+                cid = NS_SRV_CID;
+            } else if cid0 == NS_SRV_CID {
+                let dst = NS_INFLIGHT;
+                if dst == usize::MAX {
+                    return 0; // 没有在途请求: 无主应答, 丢弃
+                }
+                NS_INFLIGHT = usize::MAX;
+                cid = dst;
+            }
+        }
     }
     let chp = match unsafe { chan_ptr(cid) } {
         Some(p) => p,
@@ -1076,6 +1095,8 @@ extern "C" {
     fn netstack_ep_set(c: u32);
     fn netstack_sock_main() -> u32;
     fn netstack_sock_main_set(c: u32);
+    fn ns_srv_ep() -> u32;
+    fn ns_srv_ep_set(c: u32);
     fn dl_ep() -> u32;
     fn dl_ep_set(c: u32);
     fn unpack_ep() -> u32;
@@ -2143,7 +2164,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 2 => netdrv_ep_cap(),
                 5 => netstack_ep(),   // 驱动侧取 TX 通道端点
                 6 => netstack_ep(),   // 协议栈侧取 TX 通道端点
-                11 => netstack_sock_main(), // 应用取协议栈 socket 主端点
+                11 => netstack_sock_main(), // 应用取协议栈 socket 主端点 (客户端通道)
+                14 => ns_srv_ep(),          // netstack 取服务端通道端点
                 12 => dl_ep(),        // 验证进程取下载进程端点
                 13 => unpack_ep(),   // 验证/解包进程端点 (收发数据) (同一通道另一端)
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
@@ -2278,6 +2300,11 @@ static mut MFS_CLI_CID: usize = usize::MAX;
 static mut MFS_U6_CID: usize = usize::MAX;
 static mut MFS_INFLIGHT: usize = usize::MAX;
 static mut MFS_U6_TOK: u32 = 0;
+// netstack socket 主端点: 同 MFS 一样拆成客户端/服务端两条通道 + 网关,
+// 避免 dl_main 发完请求立即收时读到自己的回显。
+static mut NS_SRV_CID: usize = usize::MAX;
+static mut NS_CLI_CID: usize = usize::MAX;
+static mut NS_INFLIGHT: usize = usize::MAX;
 static mut CHAN_WAITER: [usize; NCHAN] = [usize::MAX; NCHAN]; // 每通道一个阻塞等待者
 // 规范 N10: 发送方队列满时让出 CPU 并重试 —— 每通道一个阻塞发送者,
 // 接收方消费消息时唤醒, 避免忙等。
@@ -2389,9 +2416,40 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // 帧通道端点: 协议栈→驱动 方向 (网络规范 4.2 的第二条单向通道)
         let netstack_ep = rust_cap_grant(capability::CAP_ENDPOINT, 4);
         netstack_ep_set(netstack_ep);
+
         // 包管理器端点 (规范 §3): 应用取协议栈 socket 主端点 (role 11),
         // 验证进程取下载进程端点 (role 12), 解包/验证收发端点 (role 13)
-        netstack_sock_main_set(rust_ep_create(0));
+        // netstack socket 主端点拆成两条通道 + 网关 (同 MFS):
+        //   role 11 → 客户端通道 (dl_main 发请求)
+        //   role 14 → 服务端通道 (netstack 收请求, 回发应答到客户端通道)
+        let ns_cli = rust_ep_create(0);
+        let ns_srv = rust_ep_create(0);
+        netstack_sock_main_set(ns_cli);
+        {
+            let cli_cid = match caps_opt() {
+                Some(c) => match (*c).lookup(ns_cli) {
+                    Some((_t, id)) => id as usize,
+                    None => usize::MAX,
+                },
+                None => usize::MAX,
+            };
+            let srv_cid = match caps_opt() {
+                Some(c) => match (*c).lookup(ns_srv) {
+                    Some((_t, id)) => id as usize,
+                    None => usize::MAX,
+                },
+                None => usize::MAX,
+            };
+            if cli_cid != usize::MAX && srv_cid != usize::MAX {
+                NS_SRV_CID = srv_cid;
+                NS_CLI_CID = cli_cid;
+                // 把服务端令牌写进 netstack 的令牌页 (0x3FF010), 供其取用
+                unsafe {
+                    let tok_page = 0x3ff010usize as *mut u32;
+                    *tok_page = ns_srv;
+                }
+            }
+        }
         dl_ep_set(rust_ep_create(0));
         unpack_ep_set(rust_ep_create(0));
         // 驱动服务专用堆: 从 0x3000000 起 (与用户通用堆分开, 便于回收)

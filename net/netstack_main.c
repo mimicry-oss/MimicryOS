@@ -377,9 +377,12 @@ void netstack_main(void)
     sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
 
     /* 主端点: 应用→协议栈 的 SOCKET 请求 (规范 §5.2/§5.3)
-     * 由内核创建并经 SYS_CAP_GET(role 11) 发放 */
+     * 内核把主端点拆成两条通道 + 网关 (同 MFS):
+     *   role 11 = 客户端通道 (dl_main 发请求, 网关路由到服务端)
+     *   role 14 = 服务端通道 (netstack 收请求, 回发应答经网关路由回客户端)
+     * netstack 持服务端通道, 收到的请求发回应答也经服务端通道 (网关自动路由回发起方)。 */
     {
-        long long r = sys_call(SYS_CAP_GET, (long long)11, 0, 0, 0);
+        long long r = sys_call(SYS_CAP_GET, (long long)14, 0, 0, 0);
         if (r <= 0 || r == (long long)-1) {
             sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS NO MAIN EP\n", 15, 0);
             goto out;
