@@ -518,14 +518,15 @@ void netstack_main(void)
                     value = 0x00000001; /* 链路 up */
                 } else if (op == NS_OP_DATA) {
                     /* 数据面 (规范 §5.4 环的 IPC 承载):
-                     * 应用→栈: arg0 = socket 端点, 消息体 = 数据 */
+                     * 应用→栈: arg0 = socket 端点 (在 msg[4..7]), 消息体 = 数据 (msg+8) */
                     int i;
+                    unsigned int data_ep = tag;  /* dl_main 把 sock_ep 放在 msg[4..7] */
                     for (i = 0; i < NS_SOCK_MAX; i++) {
-                        if (c->socks[i].used && c->socks[i].ep == arg0) {
-                            unsigned int dlen = len_out > 4 ? len_out - 4 : 0;
+                        if (c->socks[i].used && c->socks[i].ep == data_ep) {
+                            unsigned int dlen = len_out > 8 ? len_out - 8 : 0;
                             if (dlen > 0 && dlen <= 512) {
                                 status = net_tcp_send(&c->socks[i].pcb,
-                                                     c->msg + 4, (unsigned short)dlen);
+                                                     c->msg + 8, (unsigned short)dlen);
                             } else {
                                 status = -22;
                             }

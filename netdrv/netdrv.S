@@ -396,38 +396,31 @@ sys_pci_call:
     ret
 
 /* =========================================================================
- * nic_recv — 轮询接收环, 返回 eax=帧长(不含 CRC), 无帧返回 0
+ * nic_recv — 轮询接收环 (Linux 8139too 驱动方式)
+ * 用 ChipCmd & RxBufEmpty 判断有包, 不用 CBR/CAPR 比较
  * ======================================================================= */
 nic_recv:
     mov L_io_base(%rip), %r12d
 
-    /* cbr = inw(CBR) */
+    /* 检查 ChipCmd & RxBufEmpty (bit 0): 0 = 有包 */
     mov %r12d, %edi
-    add $RTL_CBR, %edi
-    call sys_inw
-    mov %ax, %r13w              /* r13w = cbr */
+    add $RTL_CHIPCMD, %edi
+    call sys_inb
+    test $1, %al
+    jnz L_recv_none             /* RxBufEmpty=1: 无包 */
 
-    /* 内部读指针 = (inw(CAPR) + 16) & 0x1FFF */
-    mov %r12d, %edi
-    add $RTL_CAPR, %edi
-    call sys_inw
-    movzwl %ax, %r14d
-    add $RTL_CAPR_OFF, %r14d
-    and $0x1FFF, %r14d          /* r14d = 读指针 */
+    /* cur_rx 从软件变量取 (从 0 开始, 递增) */
+    mov L_cur_rx(%rip), %r14d
 
-    cmp %r13w, %r14w
-    je L_recv_none
-
-    /* pkt = rx_virt + 读指针 */
+    /* pkt = rx_virt + cur_rx */
     mov L_rx_virt(%rip), %r15
-    mov %r14d, %eax
-    add %rax, %r15
+    add %r14, %r15
 
     movzwl (%r15), %r8d         /* status */
     test $1, %r8d
-    jz L_recv_skip
+    jz L_recv_skip              /* RxStatusOK=0: 包未就绪 */
 
-    movzwl 2(%r15), %r9d        /* plen = size+4 */
+    movzwl 2(%r15), %r9d        /* plen = size+4 (含 CRC) */
     cmp $64, %r9d
     jb L_recv_skip
     cmp $1518, %r9d
@@ -445,37 +438,44 @@ nic_recv:
     cld
     rep movsb
 
-    call rx_advance
+    /* 推进 cur_rx = (cur_rx + plen + 4 + 3) & ~3, 回写 CAPR */
+    movzwl 2(%r15), %ecx
+    add $4, %ecx                /* +4 = 含 CRC 的总长 */
+    add $3, %ecx
+    and $~3, %ecx
+    add %r14, %rcx
+    and $0x1FFF, %ecx
+    mov %ecx, L_cur_rx(%rip)
+    sub $RTL_CAPR_OFF, %ecx
+    and $0x1FFF, %ecx
+    mov %r12d, %edi
+    add $RTL_CAPR, %edi
+    mov %cx, %si
+    call sys_outw
+
     mov %r9d, %eax
     ret
 
 L_recv_skip:
-    call rx_advance
+    /* 包错误: 也推进 cur_rx */
+    movzwl 2(%r15), %ecx
+    add $4, %ecx
+    add $3, %ecx
+    and $~3, %ecx
+    add %r14, %rcx
+    and $0x1FFF, %ecx
+    mov %ecx, L_cur_rx(%rip)
+    sub $RTL_CAPR_OFF, %ecx
+    and $0x1FFF, %ecx
+    mov %r12d, %edi
+    add $RTL_CAPR, %edi
+    mov %cx, %si
+    call sys_outw
     xor %eax, %eax
     ret
 
 L_recv_none:
     xor %eax, %eax
-    ret
-
-/* rx_advance — 推进接收环读指针并回写 CAPR */
-rx_advance:
-    mov L_io_base(%rip), %r12d
-    mov L_rx_virt(%rip), %r15
-    movzwl 2(%r15), %ecx
-    add $3, %ecx
-    and $~3, %ecx
-    add $RTL_RXHDR, %ecx
-    movzwl %r14w, %eax
-    add %ecx, %eax
-    and $0x1FFF, %eax
-    mov %ax, %r14w
-    sub $RTL_CAPR_OFF, %ax
-    and $0x1FFF, %ax
-    mov %r12d, %edi
-    add $RTL_CAPR, %edi
-    mov %ax, %si
-    call sys_outw
     ret
 
 /* =========================================================================
@@ -686,6 +686,8 @@ L_ns_out:
     .section .data
     .align 8
 L_io_base:   .long 0
+L_dig_out:   .byte 0
+L_cur_rx:    .long 0    /* 接收环读指针 (软件变量, 从 0 开始) */
 L_dmaout:    .quad 0, 0
 L_rx_virt:   .quad 0
 L_tx_phys:   .quad 0
