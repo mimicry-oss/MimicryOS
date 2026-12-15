@@ -54,21 +54,27 @@ kernel.c (你的) ──3 个钩子──┬─ rust_tick_hook       每 tick �
 kbdrv.asm = IRQ1 中断驱动键盘 (纯汇编: 33号门 + 扫描码翻译 + 双环形
 队列), shell 与 SYS_READ 各占一条队列; 早期 rust_kb_feed 副本机制已由它取代
 
-rust_kernel.rs = 调度(12槽/优先级/睡眠/死槽回收) + 16 个系统调用分发
+rust_kernel.rs = 调度(24槽/优先级/睡眠/死槽回收) + 20+ 系统调用分发
 frame/kmem/vma/pagetable = 内存全套
 capability  = 令牌发放校验（帧缓冲/端点/文件）
-ipc         = 3 通道环形缓冲, 按端点路由, 阻塞唤醒
-tmpfs       = 内存文件系统 (8文件×256B)
+ipc         = 32 通道环形缓冲, 按端点路由, 阻塞唤醒
+tmpfs       = 内存文件系统 (8文件×1KB)
 elf/elfprog = ELF64 解析 + 位置无关镜像 + 运行时装载
 translator  = 用户态 VFS 翻译器协议 (OPEN/READ/WRITE/STAT)
 userland1-5 = 六个 ring3 任务 (见上表)
+userland6  = 快照客户端
+netdrv/    = 网卡驱动服务 (ring3)
+net/       = 协议栈服务 (ring3)
+pkg/       = 包管理器四进程 (下载/验证/解包/激活)
+init/rs/   = init (Rust) + svcmgr (NASM)
 ata.S       = ATA PIO 块设备 (LBA28, 逐扇区等 DRQ), 经 SYS_BLKRD/BLKWR 暴露
-mfs/        = MFS 规范实现 (C89), MSVC 编译为平铺镜像, 装载为 ring3 服务
+mfs/        = MFS 规范实现 (C89), MSVC/mingw 编译为平铺镜像, 装载为 ring3 服务 (含 IPC 服务循环)
 ```
 
 系统调用号：0 read · 1 write/画点 · 2 字形 · 4/5 IPC · 6/7/8 文件
 · 9/10 VMO · 11 spawn · 12 yield · 13 fill · 14 sleep · 15 brk · 16 wait
-· 17/18 块设备读写 · 60 exit
+· 17/18 块设备读写 · 25/26 TASK_TERM/WAIT · 27 CAP_GET · 28 EP_CREATE
+· 29 IPC_RECV_NB · 60 exit · 61/62 SHUTDOWN/REBOOT
 
 ## 构建 / 测试
 
@@ -77,7 +83,7 @@ mkbootimg(bootboot)。
 
 ```
 make                        # 内核混合构建 C+asm+Rust
-bash tools/ci.sh            # 全套: 81 项宿主单测 + 构建 + QEMU 启动 + 屏幕检查
+bash tools/ci.sh            # 全套: 87 项宿主单测 + 构建 + QEMU 启动 + 屏幕检查
 rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 ```
 
@@ -91,10 +97,12 @@ rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 - 页表自举已上线（每进程独立页表仍属后续工作，非当前欠账）
 - 翻译器双后端：内核 tmpfs + 你的 fat12 真实磁盘（`d:` 前缀路由）
 - 父子退出语义已就位（SYS_WAIT 取退出码）
-- MFS ring3 服务已闭环（屏幕行 21 输出 OK；文件数据与超级块可在磁盘镜像验证）
+- MFS ring3 服务已闭环（屏幕行 21 输出 OK）；快照 IPC 闭环已验证（行31 SNAP IPC OK）
+- init 引导闭环已跑通（行23 SVC OK）；svcmgr 服务循环 LOOKUP/START/STOP/CHECK_IN
+- 协议栈服务已启动（行32 NETSTACK READY）；网络数据面（RX/TX）仍在排查
 - 块设备区域固定为 LBA 20000 起、512 块（每块 8 扇区=4KB）
 
 ## 合流建议
 
-test 对 main 的侵入只有 kernel.c 的 4 个钩子 + Makefile 两行 + docs/。
+test 对 main 的侵入只有 kernel.c 的钩子 (24 处 [test] 标记) + Makefile + docs/。
 要合流：`git merge test` 冲突面极小；不合流也可独立演进（CI 全绿）。
