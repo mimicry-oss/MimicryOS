@@ -1824,8 +1824,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd8→行25 (内核诊断), fd9→行26 (svcmgr 诊断),
         // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断),
         // fd13→行30 / fd14→行31 (快照客户端),
-        // fd15→行32 (协议栈服务)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 19 {
+        // fd15→行32 (协议栈服务), fd19→行36 (激活进程), fd20→行37 (调试)
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 20 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1845,6 +1845,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 17 => 34,   // 验证进程
                 18 => 35,   // 解包进程
                 19 => 36,   // 激活进程
+                20 => 37,   // 调试 (netstack 专用)
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;

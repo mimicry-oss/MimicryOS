@@ -236,7 +236,10 @@ L_loop:
     call frame_forward
 
 L_sleep:
-    mov $1, %edi
+    /* 内核约定: SYS_SLEEP 读 rsi (init 也用 rsi); 原先放 rdi 会让
+     * rsi 残留 L_msgbuf 指针 → delay 被钳到 6000 tick (60s), 主循环
+     * 几乎不轮询, TX/RX 全堵。 */
+    mov $1, %esi
     mov $SYS_SLEEP, %eax
     int $0x80
     jmp L_loop

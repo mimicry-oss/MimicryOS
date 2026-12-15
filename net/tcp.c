@@ -69,7 +69,16 @@ uint16_t net_tcp_build(uint8_t* frame, const uint8_t* src_ip, const uint8_t* dst
     if (t->csum == 0) t->csum = htons(0xFFFFu);
 
     net_ipv4_build(frame, src_ip, dst_ip, NET_PROTO_TCP, tcplen);
-    return (uint16_t)(14 + 20 + tcplen);
+    {
+        /* 规范 4.2: 帧长必须 60..1514 (不含 FCS)。TCP SYN 等控制段
+         * 只有 54 字节, 必须补 0 到以太网最小帧长 60, 否则帧通道拒绝。 */
+        uint16_t total = (uint16_t)(14 + 20 + tcplen);
+        if (total < 60) {
+            memset(frame + total, 0, 60 - total);
+            total = 60;
+        }
+        return total;
+    }
 }
 
 /* 内部：构造并发送一个 TCP 段；frame 为临时栈缓冲。 */
