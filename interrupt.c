@@ -15,8 +15,17 @@ static const char* exception_names[] = {
     "Reserved", "Reserved", "Security", "Reserved"
 };
 
-void interrupt_dispatcher(interrupt_frame_t* frame) {
+/* [test] 返回新 rsp (0=不切换): ring3 异常杀任务继续跑, 机关同 IRQ 抢占 */
+unsigned long long interrupt_dispatcher(interrupt_frame_t* frame) {
     if (frame->int_no < 32) {
+        /* [test] 钩子: ring3 故障不拖垮内核 (MFS 规范 §2), ring0 仍停机 */
+        {
+            extern unsigned long long rust_fault_kill(interrupt_frame_t* frame);
+            unsigned long long nrsp = rust_fault_kill(frame);
+            if (nrsp != 0) {
+                return nrsp;
+            }
+        }
         print("\n!!! CPU Exception !!!\n  ");
         print(exception_names[frame->int_no]);
         print("\n  RIP: ");
@@ -33,6 +42,7 @@ void interrupt_dispatcher(interrupt_frame_t* frame) {
         print("\n  System halted!\n");
         while(1) { __asm__ volatile("hlt"); }
     }
+    return 0;
 }
 
 unsigned long long irq_dispatcher(interrupt_frame_t* frame) {

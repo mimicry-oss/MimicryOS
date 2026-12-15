@@ -579,13 +579,13 @@ tx_poll:
     cmp $-1, %rax
     je L_tx_none
 
+
     /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4
      * L_msgbuf 存的是消息区指针 */
     mov L_msgbuf(%rip), %r13
     movzbl 0(%r13), %ebx        /* kind */
     movzbl 1(%r13), %r14d       /* flags */
     movzwl 2(%r13), %r15d       /* len */
-
     cmp $1, %ebx
     je L_tx_start
     cmp $2, %ebx
@@ -613,6 +613,7 @@ L_tx_cont:
     add %rbx, %rdi               /* dst = buf + 旧长度 */
     lea 4(%r13), %rsi            /* src = msg + 4 */
     mov %r15d, %ecx
+
     cld
     rep movsb
     mov %r12d, L_rx2_len(%rip)

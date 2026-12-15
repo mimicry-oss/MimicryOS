@@ -470,13 +470,21 @@ void netstack_main(void)
                             }
                             {
                                 long long er = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
+                                sys_call(SYS_WRITE, 20, (long long)(unsigned long long)(er > 0 ? "SA" : "SB"), 2, 0);
                                 if (er > 0) c->socks[i].ep = (unsigned int)(unsigned long long)er;
                                 else { status = -12; break; }
                             }
                             {
                                 long long vr = sys_call(SYS_VMO_CREATE, 4, 0, 0, 0);
-                                if (vr > 0) c->socks[i].vmo = (unsigned int)(unsigned long long)vr;
-                                else { status = -12; break; }
+                                /* [fix] VMO 基址在内核高半区, 按 long long 符号解释
+                                 * 是负数 — 不能用 >0 判成功 (userland 用 u64 无此问题)。
+                                 * 数据面当前走 IPC, vmo 字段预留给规范 §5.4 环形缓冲,
+                                 * 创建失败也不阻断 socket 创建。 */
+                                if (vr != 0 && vr != -1) {
+                                    c->socks[i].vmo = (unsigned int)(unsigned long long)vr;
+                                } else {
+                                    c->socks[i].vmo = 0;
+                                }
                             }
                             c->socks[i].used = 1;
                             value = c->socks[i].ep;
@@ -502,7 +510,9 @@ void netstack_main(void)
                             break;
                         }
                     }
-                    if (i == NS_SOCK_MAX) status = -9; /* EBADF */
+                    if (i == NS_SOCK_MAX) {
+                        status = -9; /* EBADF */
+                    }
                 } else if (op == NS_OP_CLOSE) {
                     int i;
                     for (i = 0; i < NS_SOCK_MAX; i++) {
@@ -546,6 +556,8 @@ void netstack_main(void)
                 resp[13] = (unsigned char)((value >> 8) & 0xFF);
                 resp[14] = (unsigned char)((value >> 16) & 0xFF);
                 resp[15] = (unsigned char)((value >> 24) & 0xFF);
+                /* [debug] 魔数: 证明应答来自 netstack */
+                resp[20] = 'N'; resp[21] = 'S'; resp[22] = 'T';
 
                 sys_call(SYS_IPC_SEND, (long long)c->main_ep,
                          (long long)(unsigned long long)resp, 48, 0);

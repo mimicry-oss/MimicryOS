@@ -1825,7 +1825,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断),
         // fd13→行30 / fd14→行31 (快照客户端),
         // fd15→行32 (协议栈服务), fd19→行36 (激活进程), fd20→行37 (调试)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 20 {
+        // fd21→行38, fd22→行39 (调试)
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 22 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1846,6 +1847,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 18 => 35,   // 解包进程
                 19 => 36,   // 激活进程
                 20 => 37,   // 调试 (netstack 专用)
+                21 => 38,   // 调试
+                22 => 39,   // 调试
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2447,6 +2450,18 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let netstack_ep = rust_cap_grant(capability::CAP_ENDPOINT, 4);
         netstack_ep_set(netstack_ep);
 
+        // [fix] 通道初始化 + 固定通道(0..4)标记必须先于任何动态 rust_ep_create:
+        // 否则动态端点落到 0..3, 与 ep0/eq/er(任务A/翻译器)及帧通道(3/4)冲突;
+        // 且 rust_ipc_channel_init 会清 EP_CH_USED 位图, 事后补标记无效。
+        rust_ipc_channel_init();
+        {
+            let used = core::ptr::addr_of_mut!(EP_CH_USED) as *mut bool;
+            *used.add(0) = true;
+            *used.add(1) = true;
+            *used.add(2) = true;
+            *used.add(3) = true;
+            *used.add(4) = true;
+        }
         // 包管理器端点 (规范 §3): 应用取协议栈 socket 主端点 (role 11),
         // 验证进程取下载进程端点 (role 12), 解包/验证收发端点 (role 13)
         // netstack socket 主端点拆成两条通道 + 网关 (同 MFS):
@@ -2488,7 +2503,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // 驱动服务专用堆: 从 0x3000000 起 (与用户通用堆分开, 便于回收)
         let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
         *nb = 0x0300_0000;
-        rust_ipc_channel_init();
+        // [fix] rust_ipc_channel_init 已上移到动态创建之前, 此处不再重复调用
         // 规范 N5: 既有固定通道 0/1/2 已存在端点能力, 标记为已占用,
         // 动态创建从通道 5 开始。帧通道两条单向通道占 3/4, 必须一并标记,
         // 否则动态端点会落到 4 上, 与协议栈帧通道共用队列互相吞消息。
@@ -2818,6 +2833,58 @@ pub extern "C" fn rust_thread_counts(which: u32) -> u32 {
 }
 
 // pit_tick 每 tick 调, 传当前现场位置, 返回下一个该跑的 rsp (0=不动)
+#[no_mangle]
+/// [fix] ring3 异常钩子 (MFS 规范 §2: 服务进程崩溃不得拖垮内核):
+/// cs 低 2 位 = 3 → 用户态故障: 清算并杀死故障任务, 返回新 rsp 切下一任务;
+/// ring0 故障返回 0 → 走原停机路径 (内核 bug 仍致命)。
+/// 帧布局与 IRQ/syscall 同 (22 槽): cs 在 15 寄存器 + int_no + err 之后 (偏移 136)。
+#[no_mangle]
+pub extern "C" fn rust_fault_kill(frame: u64) -> u64 {
+    let cs = unsafe { *(frame as *const u64).add(18) };  // 15 寄存器+int_no+err 后: rip=17, cs=18
+    if cs & 3 == 0 {
+        return 0; // ring0: 停机
+    }
+    unsafe {
+        let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+        let me = (*s).cur_index();
+        // 退出清算: 同 SYS_EXIT (能力级联回收 + 窗口归还 + 父退出事件)
+        let mut dead: [u32; 16] = [0; 16];
+        let n = capacct_reap(me as u8, dead.as_mut_ptr(), 16) as usize;
+        let dp = dead.as_ptr();
+        let mut k = 0usize;
+        while k < n {
+            rust_cap_revoke(*dp.add(k));
+            k += 1;
+        }
+        (*s).exit_cur();
+        let wt = core::ptr::addr_of_mut!(WINTAB) as *mut usize;
+        let mut k = 0usize;
+        while k < NW {
+            if *wt.add(k) == me {
+                *wt.add(k) = usize::MAX;
+                break;
+            }
+            k += 1;
+        }
+        // 退出码 139 = 128+11 (SIGSEGV 惯例), 父 WAIT 可取
+        (*s).child_exit(me, 139u8);
+        if let Some(p) = (*s).parent_of(me) {
+            (*s).wake(p);
+        }
+        // 控制台留痕 (故障任务与故障地址)
+        let mut line: [u8; 32] = [0; 32];
+        const PRE: &[u8] = b"[fault] task killed\0";
+        let mut i = 0usize;
+        while i < PRE.len() - 1 {
+            line[i] = PRE[i];
+            i += 1;
+        }
+        line[i] = 0;
+        fb_print(line.as_ptr());
+        rust_schedule(frame)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rust_schedule(frame: u64) -> u64 {
     unsafe {

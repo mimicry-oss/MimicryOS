@@ -71,6 +71,11 @@ common_stub:
     mov rdi, rsp
     cld
     call interrupt_dispatcher
+    ; [test] 返回新 rsp 就换栈 — ring3 故障杀任务切下一任务
+    test rax, rax
+    jz .keep
+    mov rsp, rax
+.keep:
     POPA64
     add rsp, 16
     iretq

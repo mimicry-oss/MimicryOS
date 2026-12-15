@@ -102,6 +102,24 @@ static void build_req(unsigned char *req, unsigned int op, unsigned int tag,
     req[22] = flags & 0xFF; req[23] = (flags >> 8) & 0xFF;
 }
 
+/* 收 netstack 控制面应答: 通道是共享 FIFO, 会混入外来消息。
+ * 只接受魔数 NST@20 且 op 匹配的应答, 其余丢弃重收 (与内核 rust_snap_call 同模式)。
+ * 超时返回 -1。 */
+static int recv_ns_resp(unsigned int ep, unsigned char *buf,
+                        unsigned int want_op, unsigned long long *len_out) {
+    for (int tries = 0; tries < 300; tries++) {
+        *len_out = 0;
+        if (sock_recv(ep, buf, len_out) == 0) {
+            int ok_magic = (buf[20] == 'N' && buf[21] == 'S' && buf[22] == 'T');
+            int ok_op = ((unsigned int)buf[0] == (want_op & 0xFFu));
+            if (ok_magic && ok_op) return 0;
+            /* 外来消息: 丢弃, 继续收 */
+        }
+        sys_call(SYS_SLEEP, 1, 0, 0, 0);
+    }
+    return -1;
+}
+
 /* 解析 48B 应答: op@0 status@4 tag@8 value@12 */
 static int parse_resp(const unsigned char *resp, unsigned int *status, unsigned int *value) {
     unsigned int op = resp[0] | (resp[1] << 8) | (resp[2] << 16) | (resp[3] << 24);
@@ -148,9 +166,11 @@ void dl_main(void) {
         /* SOCKET (TCP) */
         build_req(req, NS_OP_SOCKET, 1, 0, 0, NULL, 0, 0);
         sock_send(ns_main, req, 48);
-        /* 收应答 */
-        len_out = 0;
-        while (sock_recv(ns_main, msg, &len_out) != 0) { sys_call(SYS_SLEEP, 1, 0, 0, 0); }
+        /* 收应答: 验证魔数+op, 丢弃外来消息 */
+        if (recv_ns_resp(ns_main, msg, NS_OP_SOCKET, &len_out) != 0) {
+            sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL SOCK FAIL\n", 14, 0);
+            goto out;
+        }
         op = parse_resp(msg, &status, &value);
         if (status != 0 || value == 0) {
             sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL SOCK FAIL\n", 14, 0);
@@ -161,8 +181,10 @@ void dl_main(void) {
         /* CONNECT */
         build_req(req, NS_OP_CONNECT, 2, sock_ep, 0, HTTP_IP, HTTP_PORT, 0);
         sock_send(ns_main, req, 48);
-        len_out = 0;
-        while (sock_recv(ns_main, msg, &len_out) != 0) { sys_call(SYS_SLEEP, 1, 0, 0, 0); }
+        if (recv_ns_resp(ns_main, msg, NS_OP_CONNECT, &len_out) != 0) {
+            sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL CONN FAIL\n", 14, 0);
+            goto out;
+        }
         op = parse_resp(msg, &status, &value);
         if (status != 0) {
             sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL CONN FAIL\n", 14, 0);
