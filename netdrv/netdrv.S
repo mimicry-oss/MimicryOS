@@ -191,15 +191,17 @@ L_mac_loop:
     mov %r8d, %esi
     call sys_outl
 
-    mov %r12d, %edi
-    add $RTL_RXCONFIG, %edi
-    mov $0x0E, %esi
-    call sys_outl
-
+    /* 先启用 RX/TX (Linux 8139too 驱动顺序: ChipCmd 在 RxConfig 之前) */
     mov %r12d, %edi
     add $RTL_CHIPCMD, %edi
     mov $RTL_CMD_RXENB | RTL_CMD_TXENB, %esi
     call sys_outb
+
+    /* RxConfig: Rcv8K | RxNoWrap | AcceptBroadcast (QEMU user 网络需广播 ARP) */
+    mov %r12d, %edi
+    add $RTL_RXCONFIG, %edi
+    mov $0x0800000E, %esi
+    call sys_outl
 
     /* 记状态 */
     mov %r12d, L_io_base(%rip)
