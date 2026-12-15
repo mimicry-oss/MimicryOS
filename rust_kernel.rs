@@ -2472,6 +2472,9 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             if cli_cid != usize::MAX && srv_cid != usize::MAX {
                 NS_SRV_CID = srv_cid;
                 NS_CLI_CID = cli_cid;
+                // [fix] 必须把服务端令牌登记到 C 侧, 否则 role 14 返回 0,
+                // netstack 取不到主端点会打印 NS NO MAIN EP 并退出
+                ns_srv_ep_set(ns_srv);
                 // 把服务端令牌写进 netstack 的令牌页 (0x3FF010), 供其取用
                 unsafe {
                     let tok_page = 0x3ff010usize as *mut u32;
