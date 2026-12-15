@@ -2245,6 +2245,34 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = 0;
             return rust_schedule(frame as u64);
         }
+        // 61 = SYS_SHUTDOWN / 62 = SYS_REBOOT: init §7 关机/重启 (仅 init 可用)
+        if f.rax == syscall::SYS_SHUTDOWN || f.rax == syscall::SYS_REBOOT {
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let me = (*s).cur_index();
+            if me != INIT_TASK_IDX {
+                f.rax = u64::MAX; // 只有 init 能关机/重启
+                return 0;
+            }
+            if f.rax == syscall::SYS_SHUTDOWN {
+                // 关机: 关中断后 halt
+                unsafe {
+                    core::arch::asm!("cli; hlt", options(nostack));
+                }
+            } else {
+                // 重启: 故意触发三重故障 (加载坏 IDT → #GP → #DF → #DF → 复位)
+                unsafe {
+                    let bad_idt: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    core::arch::asm!(
+                        "cli",
+                        "lidt [rdi]",
+                        in("rdi") bad_idt.as_ptr(),
+                        options(nostack)
+                    );
+                }
+            }
+            f.rax = 0;
+            return 0;
+        }
         let mut fb = syscall::Framebuffer {
             base: FB_BASE,
             scan: FB_SCAN,
@@ -2305,6 +2333,7 @@ static mut MFS_U6_TOK: u32 = 0;
 static mut NS_SRV_CID: usize = usize::MAX;
 static mut NS_CLI_CID: usize = usize::MAX;
 static mut NS_INFLIGHT: usize = usize::MAX;
+static mut INIT_TASK_IDX: usize = usize::MAX; // init 任务槽号 (关机/重启权限校验)
 static mut CHAN_WAITER: [usize; NCHAN] = [usize::MAX; NCHAN]; // 每通道一个阻塞等待者
 // 规范 N10: 发送方队列满时让出 CPU 并重试 —— 每通道一个阻塞发送者,
 // 接收方消费消息时唤醒, 避免忙等。
@@ -2664,7 +2693,8 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             );
             if ilen > 0 {
                 // spawn_elf_image 直接从包装缓冲装载, 不读 tmpfs。
-                spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
+                let init_idx = spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
+                INIT_TASK_IDX = init_idx as usize;
                 // 规范 §4: fs 是引导表第 1 项, 必须在 svcmgr 之前就绪。
                 // mfs.bin 由内核直接 spawn (预编译平坦二进制, init 无法经
                 // SYS_SPAWN 拉起), 内核在这里代它向 init 的 fs 端点发 READY。

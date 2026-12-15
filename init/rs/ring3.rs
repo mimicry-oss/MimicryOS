@@ -24,6 +24,8 @@ const SYS_SLEEP: u64 = 14;
 const SYS_YIELD: u64 = 12;
 const SYS_CAP_GET: u64 = 27;
 const SYS_TASK_TERM: u64 = 25;
+const SYS_SHUTDOWN: u64 = 61;
+const SYS_REBOOT: u64 = 62;
 const SYS_IPC_SEND: u64 = 4;
 const SYS_SPAWN: u64 = 11;
 
@@ -83,6 +85,16 @@ fn ipc_recv_nb(tok: u64, buf: *mut u8, len_out: *mut u64, cap_out: *mut u32) -> 
 #[inline(always)]
 fn sleep(ticks: u64) {
     unsafe { asm!("int 0x80", in("rax") SYS_SLEEP, in("rsi") ticks, lateout("rax") _) }
+}
+
+#[inline(always)]
+fn sys_shutdown() {
+    unsafe { asm!("int 0x80", in("rax") SYS_SHUTDOWN, lateout("rax") _) }
+}
+
+#[inline(always)]
+fn sys_reboot() {
+    unsafe { asm!("int 0x80", in("rax") SYS_REBOOT, lateout("rax") _) }
 }
 
 #[inline(always)]
@@ -328,6 +340,18 @@ pub extern "C" fn _start() -> ! {
                     status = -9; // EBADF
                     value = 0;
                 }
+            }
+            // SHUTDOWN (规范 §7.1)
+            3 => {
+                sys_shutdown();
+                status = 0;
+                value = 0;
+            }
+            // REBOOT (规范 §7.2)
+            4 => {
+                sys_reboot();
+                status = 0;
+                value = 0;
             }
             _ => {
                 status = -22; // EINVAL
