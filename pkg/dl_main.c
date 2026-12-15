@@ -33,7 +33,7 @@
 
 /* HTTP 服务器配置 (静态, 规范 5.1) */
 static const uint8_t HTTP_IP[4] = {10, 0, 2, 2};  /* QEMU 用户网络网关 */
-#define HTTP_PORT  80
+#define HTTP_PORT  8080
 
 #ifndef NULL
 #define NULL ((void*)0)
