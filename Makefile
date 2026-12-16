@@ -46,7 +46,7 @@ RUSTC ?= rustc
 RUST_OK := $(shell command -v rustc >/dev/null 2>&1 && echo yes)
 ifeq ($(RUST_OK),yes)
 OBJS += rust_kernel.o
-rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin net/netstack.bin pkg/dl_main.bin pkg/vf_main.bin pkg/unpack_main.bin pkg/act_main.bin init/init.bin svcmgr/ring3.bin init/rs/mini.o uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin uapp/probe_ipc.bin mfs/mfs.bin
+rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin net/netstack.bin pkg/dl_main.bin pkg/vf_main.bin pkg/unpack_main.bin pkg/act_main.bin init/init.bin svcmgr/ring3.bin init/rs/mini.o uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin uapp/probe_ipc.bin mfs/mfs.bin mfs/layout.bin
 	$(RUSTC) --crate-type lib --target x86_64-unknown-none --edition 2021 \
 	    -C opt-level=2 -C relocation-model=static \
 	    --emit=obj -o $@ $<

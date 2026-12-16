@@ -109,20 +109,24 @@ static int mfs_call(unsigned int tok, const unsigned char *req,
     return r == 0 ? 0 : -1;
 }
 
-/* MFS 收应答 (非阻塞, 带 cap_out) */
+/* MFS 收应答 (带重试): 应答比发送晚几拍, 单次 NB recv 会拿空 */
 static int mfs_recv(unsigned int tok, unsigned char *resp,
                     unsigned long long *resp_len) {
     unsigned int cap_out = 0;
-    long long r;
-    register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
-    __asm__ volatile ("int $0x80"
-        : "=a"(r)
-        : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
-          "S"((long long)(unsigned long long)resp),
-          "d"((long long)(unsigned long long)resp_len),
-          "r"(cap_ptr)
-        : "%rcx", "%r11", "memory");
-    return r == 0 ? 0 : -1;
+    long long r = -1;
+    for (int i = 0; i < 300; i++) {
+        register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
+        __asm__ volatile ("int $0x80"
+            : "=a"(r)
+            : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
+              "S"((long long)(unsigned long long)resp),
+              "d"((long long)(unsigned long long)resp_len),
+              "r"(cap_ptr)
+            : "%rcx", "%r11", "memory");
+        if (r == 0) return 0;
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    return -1;
 }
 
 /* MKDIR (路径 inline, len 含 NUL; 已存在等错误忽略) */

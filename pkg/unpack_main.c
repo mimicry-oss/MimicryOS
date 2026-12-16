@@ -201,6 +201,41 @@ void unpack_main(void) {
         goto out;
     }
 
+    /* [隔离实验 88→89] 启动即发 CLOSE(fd=0) 金丝雀走 shell 通道
+     * (0x3FF00C, boot 期无任何其他 MFS 流量):
+     *   -9  → guest MFS IPC 本身正常, 之前 -22 为后续干扰所致
+     *   -22 → guest MFS IPC 对新客户端本质损坏 (与时间/干扰无关) */
+    {
+        unsigned int canary_tok = *(volatile unsigned int *)0x003FF00CUL;
+        up_trace('C');
+        if (canary_tok != 0) {
+            memset(req, 0, 48);
+            req[0] = MFS_IPC_CLOSE & 0xFF; req[1] = (MFS_IPC_CLOSE >> 8) & 0xFF;
+            int sent = 0;
+            for (int i = 0; i < 300 && !sent; i++) {
+                if (sys_call(SYS_IPC_SEND, (long long)canary_tok,
+                             (long long)(unsigned long long)req, 48, 0) == 0)
+                    sent = 1;
+                else sys_call(SYS_SLEEP, 0, 1, 0, 0);
+            }
+            up_trace(sent ? 's' : 'S');
+            if (sent) {
+                /* 服务循环在自检(格式化 20s+)后才就绪, 窗口放宽到 60s */
+                for (int i = 0; i < 6000; i++) {
+                    len_out = 0;
+                    if (mfs_recv_once(canary_tok, resp, &len_out) == 0) {
+                        trace_status(resp);
+                        break;
+                    }
+                    sys_call(SYS_SLEEP, 0, 1, 0, 0);
+                }
+            }
+            up_trace('|');
+        } else {
+            up_trace('N'); up_trace('|');
+        }
+    }
+
     /* 收验证进程控制消息 (规范 §3: 数据经 VMO, 控制经 IPC) */
     {
         long long r = sys_call(SYS_CAP_GET, (long long)13, 0, 0, 0);
@@ -296,10 +331,37 @@ void unpack_main(void) {
                         got++;
                         trace_status(resp);
                         up_trace('|');
+                        if (got >= 1) break;
                     }
                     sys_call(SYS_SLEEP, 0, 1, 0, 0);
                 }
                 up_trace('E'); up_trace('|');
+                /* [判别] SNAP_LIST(0x23): 快照演示同款 op (无路径无fd),
+                 * userland6 走同通道实测可用。若此 op 从 unpack 也成功
+                 * (status>=-2) → 客户端/通道无罪, 失败锁定在 0x01-0x14
+                 * 路径/fd 类 op 的处理。 */
+                memset(req, 0, 48);
+                req[0] = 0x23;   /* MFS_IPC_SNAP_LIST */
+                sent = 0;
+                for (int i = 0; i < 300 && !sent; i++) {
+                    if (sys_call(SYS_IPC_SEND, (long long)mfs_tok,
+                                 (long long)(unsigned long long)req, 48, 0) == 0)
+                        sent = 1;
+                    else sys_call(SYS_SLEEP, 0, 1, 0, 0);
+                }
+                up_trace(sent ? 's' : 'S'); up_trace('|');
+                if (sent) {
+                    for (int i = 0; i < 200; i++) {
+                        len_out = 0;
+                        if (mfs_recv_once(mfs_tok, resp, &len_out) == 0) {
+                            trace_status(resp);
+                            up_trace('|');
+                            break;
+                        }
+                        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+                    }
+                    up_trace('E'); up_trace('|');
+                }
             }
         }
         /* OPEN store 文件 (O_CREAT|O_TRUNC|O_WRONLY) */

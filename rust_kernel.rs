@@ -686,15 +686,17 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
                 }
                 MFS_INFLIGHT = cid0;
                 cid = mfs_srv;
-                // [debug] MFS 路由命中: 完整 48B 请求转存 0x2102c00 (覆盖式)
+                // [debug] 仅捕获 CLOSE(0x05) 请求: 完整 48B 转存 0x2102c00
                 unsafe {
-                    let dmp = 0x2102c00usize as *mut u8;
-                    let mut i = 0usize;
-                    while i < 48 {
-                        core::ptr::write_volatile(dmp.add(i), *buf.add(i));
-                        i += 1;
+                    if *buf.add(0) == 0x05 {
+                        let dmp = 0x2102c00usize as *mut u8;
+                        let mut i = 0usize;
+                        while i < 48 {
+                            core::ptr::write_volatile(dmp.add(i), *buf.add(i));
+                            i += 1;
+                        }
+                        core::ptr::write_volatile(0x2102c40usize as *mut u32, 0x4D465321u32); // '!SFM'
                     }
-                    core::ptr::write_volatile(0x2102c40usize as *mut u32, 0x4D465321u32); // '!SFM'
                 }
             } else if cid0 == mfs_srv {
                 // 通道 S 的令牌只写进了 mfs.bin 的令牌页 (0x3FF008), 客户端
