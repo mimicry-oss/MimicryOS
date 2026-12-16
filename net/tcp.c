@@ -1,7 +1,6 @@
 /* net/tcp.c — TCP 客户端状态机（规范 5.1 / 6 / 7 / 10 节） */
 #include "tcp.h"
 #include <string.h>
-
 /* 本地以太网 MAC（由平台在发帧时填；此处仅构造 IP/TCP，以太网头留给回调层）
  * 为保持核心解耦，我们在 net_tcp_build 里只从 14 字节偏移写 IPv4+TCP。 */
 

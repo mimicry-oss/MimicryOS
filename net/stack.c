@@ -129,7 +129,13 @@ static int handle_ipv4(net_stack* s, const uint8_t* frame, uint16_t len)
     if (proto == NET_PROTO_TCP) {
         net_tcp_seg seg;
         if (net_tcp_parse(frame, off, plen, &seg) != 0) return 0;
-        { const net_tcp* th = (const net_tcp*)(frame + off); if (ntohs(th->dport) != s->tcp.local_port) return 0; }
+        const net_tcp* th = (const net_tcp*)(frame + off);
+        uint16_t dport = ntohs(th->dport);
+        /* [fix] 多 socket: 回调按 dport 路由到对应 pcb (netstack_main) */
+        if (s->tcp_route_fn) {
+            return s->tcp_route_fn(s->tcp_route_ctx, frame, off, plen, &seg, dport);
+        }
+        if (dport != s->tcp.local_port) return 0;
         net_tcp_input(&s->tcp, &seg);
         return 1;
     }
@@ -147,6 +153,8 @@ int net_stack_poll(net_stack* s)
         if (n <= 0) break;
         processed++;
         uint16_t type = net_eth_parse(frame, (uint16_t)n);
+        /* [debug] 帧类型: A=ARP I=IPv4 ?=其他 (dbg_hook 由平台注入) */
+        if (s->dbg_hook) s->dbg_hook(s->dbg_ctx, (type == htons(NET_ETH_TYPE_ARP)) ? 'A' : (type == htons(NET_ETH_TYPE_IPV4)) ? 'I' : '?');
         if (type == htons(NET_ETH_TYPE_ARP)) handle_arp(s, frame, (uint16_t)n);
         else if (type == htons(NET_ETH_TYPE_IPV4)) handle_ipv4(s, frame, (uint16_t)n);
     }

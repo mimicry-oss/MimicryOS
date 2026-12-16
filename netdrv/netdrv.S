@@ -193,13 +193,12 @@ L_mac_loop:
     mov %r8d, %esi
     call sys_outl
 
-    /* 先启用 RX/TX (Linux 8139too 驱动顺序: ChipCmd 在 RxConfig 之前) */
+    /* 启用 RX/TX */
     mov %r12d, %edi
     add $RTL_CHIPCMD, %edi
     mov $RTL_CMD_RXENB | RTL_CMD_TXENB, %esi
     call sys_outb
 
-    /* RxConfig: Rcv8K | RxNoWrap | AcceptBroadcast (QEMU user 网络需广播 ARP) */
     mov %r12d, %edi
     add $RTL_RXCONFIG, %edi
     mov $0x0800000E, %esi
@@ -227,16 +226,15 @@ L_loop:
     call tx_poll
     test %eax, %eax
     jz 1f
+    mov %eax, L_tx_frame_len(%rip)
+    mov L_tx_frame_len(%rip), %eax
     call nic_send
-
 1:
     call nic_recv
     test %eax, %eax
     jz L_sleep
-
     mov %rax, %rcx
     call frame_forward
-
 L_sleep:
     /* 内核约定: SYS_SLEEP 读 rsi (init 也用 rsi); 原先放 rdi 会让
      * rsi 残留 L_msgbuf 指针 → delay 被钳到 6000 tick (60s), 主循环
@@ -366,7 +364,10 @@ sys_outw:
 sys_outl:
     mov $4, %edx
 sys_io_write:
+    /* [fix] 内核读 rsi=port / r10=value; 入口 edi=port, esi=value。
+     * 先把 value 存入 r10, 再把 port 搬入 esi (sys_io_call 会覆盖 edi)。 */
     mov %rsi, %r10
+    mov %edi, %esi
     mov $SYS_IO_WRITE, %eax
 sys_io_call:
     mov $1, %edi              /* I/O 硬件能力句柄 */
@@ -391,6 +392,8 @@ sys_pci_read:
     jmp sys_pci_call
 
 sys_pci_write:
+    /* [fix] 内核从 r9 取写值, 而调用方把 value 放 r8; 先搬到 r9。 */
+    mov %r8, %r9
     mov %rsi, %r11
     mov %rdx, %r10
     mov %rcx, %r8
@@ -424,10 +427,10 @@ nic_recv:
     add %r14, %r15
 
     movzwl (%r15), %r8d         /* status */
+    movzwl 2(%r15), %r9d        /* plen = size+4 (含 CRC) */
     test $1, %r8d
     jz L_recv_skip              /* RxStatusOK=0: 包未就绪 */
 
-    movzwl 2(%r15), %r9d        /* plen = size+4 (含 CRC) */
     cmp $64, %r9d
     jb L_recv_skip
     cmp $1518, %r9d
@@ -518,21 +521,19 @@ frame_forward:
     mov %ecx, %eax
     mov %ax, 2(%rdi)
 
-    /* data: L_msgbuf 存的是消息区指针 */
+    /* data: 每片都从帧基址 + 已发偏移取源, 不能在上次 rep 后的 rsi 上再累加。 */
     mov L_msgbuf(%rip), %rdi
     add $4, %rdi
-    mov %rsi, %rax
-    add %r8, %rax
-    mov %rax, %rsi              /* 源 = 帧基址 + 本片偏移 */
-    mov %ecx, %ecx
+    mov L_buf(%rip), %rsi
+    add %r8, %rsi               /* 源 = 帧基址 + 本片偏移 */
+    mov %ecx, %r9d              /* rep movsb 会清 rcx, 先保存本片长度 */
     cld
     rep movsb
 
     /* 末片: flags bit0 = 1 */
     mov L_msgbuf(%rip), %rdi
     mov %r8d, %r10d
-    mov %ecx, %r11d
-    add %r11d, %r10d
+    add %r9d, %r10d
     cmp %edx, %r10d
     jne 5f
     movb $1, 1(%rdi)
@@ -546,7 +547,7 @@ frame_forward:
     cmp $-1, %rax
     je L_fw_retry
 
-    add %ecx, %r8d
+    add %r9d, %r8d
     cmp %edx, %r8d
     jb 1b
     ret
@@ -580,7 +581,6 @@ tx_poll:
     int $0x80
     cmp $-1, %rax
     je L_tx_none
-
 
     /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4
      * L_msgbuf 存的是消息区指针 */
@@ -667,7 +667,10 @@ nic_send:
     /* TSAD0 = TX 缓冲物理地址 */
     mov %r12d, %edi
     add $RTL_TSAD0, %edi
-    mov L_tx_phys(%rip), %rax
+    /* [fix] TSAD0 = TX 物理地址。内核 SYS_DMA_ADDR 写出的 phys 值有误
+     * (实测为 0xc), 而 virt 值正确 (0x2102000); 恒等映射下二者相同,
+     * 故直接用 L_tx_virt 作为物理地址写网卡。 */
+    mov L_tx_virt(%rip), %rax
     mov %eax, %esi
     call sys_outl
 
@@ -705,12 +708,14 @@ L_msgbuf:    .quad 0
 L_tx_ep:     .quad 0        /* 帧通道 TX 方向端点 (协议栈→驱动) */
 L_rx2_buf:   .quad 0        /* 重组缓冲: 协议栈→驱动 方向收到的整帧 */
 L_rx2_len:   .long 0        /* 已拼出的字节数 */
+L_tx_frame_len: .long 0     /* tx_poll 帧长暂存 (调试写屏会改 rax) */
 L_rx2_msg:   .quad 0        /* 收消息缓冲 */
 L_rx2_len_tmp: .quad 0       /* 接收长度输出 */
 L_rx2_cap_tmp: .quad 0       /* 接收能力输出 */
 
 L_mac:       .space 6
 L_brk_base:  .quad 0     /* 内核写: 用户态堆基址 */
+L_ptrbuf:    .space 8
 L_msg_ok:    .ascii "NETDRV READY"
 L_msg_ok_len = . - L_msg_ok
 L_msg_fail:  .ascii "NETDRV FAIL"
@@ -723,6 +728,10 @@ L_msg_noBrk: .ascii "NETDRV NO BRK"
 L_msg_noBrk_len = . - L_msg_noBrk
     .section .netdrv_tokens,"a"
     .align 8
+    /* [fix] 令牌槽: 内核 spawn 时写 IO 能力与帧通道端点 (各 4 字节)。
+     * 段必须非空, 否则链接器丢弃 → 内核硬编码偏移补丁到代码区。 */
+    .long 0                  /* 槽 0: I/O 能力令牌 (NETDRV_TOKEN_OFF+0) */
+    .long 0                  /* 槽 1: 帧通道端点令牌 (NETDRV_TOKEN_OFF+4) */
 
     .section .rodata
 

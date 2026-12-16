@@ -254,7 +254,6 @@ static int plat_recv_frame(void *ctx, uint8_t *buf, uint16_t cap)
         unsigned char kind = c->msg[0];
         unsigned char flags = c->msg[1];
         unsigned int len = (unsigned int)c->msg[2] | ((unsigned int)c->msg[3] << 8);
-
         if (kind == NET_MSG_CTRL_REQ || kind == NET_MSG_CTRL_RESP) return 0;
         if (len == 0 || len > NET_MSG_DATA_MAX) return 0;
 
@@ -290,6 +289,7 @@ static int plat_send_frame(void *ctx, const uint8_t *frame, uint16_t len)
     int n;
     int i;
 
+
     n = net_frame_split(frame, len, c->out_msgs, NET_FRAME_MAX_MSGS);
     if (n < 0) return n;
 
@@ -298,13 +298,36 @@ static int plat_send_frame(void *ctx, const uint8_t *frame, uint16_t len)
             long long r = sys_call(SYS_IPC_SEND, (long long)c->tx_ep,
                                    (long long)(unsigned long long)&c->out_msgs[i],
                                    (long long)NET_MSG_SIZE, 0);
-            if (r == 0) break;                 /* 发出去了 */
+            if (r == 0) {
+                break;                 /* 发出去了 */
+            }
             /* 队列满: 让出 CPU 后重试, 不得丢片 */
             sys_call(SYS_YIELD, 0, 0, 0, 0);
         }
     }
     return 0;
 }
+
+/* [fix] TCP socket 发帧回调: tcp_emit 构造的帧以太网头为空,
+ * 这里补 MAC/广播 + ethertype, 再交给 plat_send_frame 拆片发送。
+ * 与 stack.c 的 stack_tcp_send 同逻辑, 但作用于 socket PCB 的 send_fn。 */
+static int tcp_sock_send(void *send_ctx, const uint8_t *frame, uint16_t len)
+{
+    struct netstack_ctx *c = (struct netstack_ctx *)send_ctx;
+    uint8_t f[NET_MAX_FRAME];
+    if (len > sizeof(f)) return -1;
+    memcpy(f, frame, len);
+    if (len >= 14) {
+        memcpy(f + 6, c->stack.mac, 6);            /* src MAC */
+        if (c->stack.gateway_mac_valid)
+            memcpy(f, c->stack.gw_mac, 6);         /* dst = gateway */
+        else
+            memset(f, 0xFF, 6);                    /* dst = broadcast */
+        f[12] = 0x08; f[13] = 0x00;                /* ethertype IPv4 */
+    }
+    return plat_send_frame(c, f, len);
+}
+
 
 /* 取时间: PIT tick 计数 */
 static uint32_t plat_now(void *ctx)
@@ -338,6 +361,39 @@ static const uint8_t CFG_GATEWAY[4]  = { 10, 0, 2, 2 };
 static const uint8_t CFG_DNS[4]      = { 10, 0, 2, 3 };
 
 /* ---- 服务入口 ---- */
+/* [debug] 帧类型打印 */
+static void frame_dbg(void* ctx, char kind) {
+    (void)ctx;
+    char dbg[3];
+    dbg[0] = kind;
+    dbg[1] = '\n';
+    sys_call(SYS_WRITE, 20, (long long)(unsigned long long)dbg, 2, 0);
+}
+
+/* [fix] TCP 输入按 dport 路由到 socket 表 (规范 §5.2: 应用持有
+ * 哪个套接字端点才能操作哪个套接字 — 多 socket 必须分发) */
+static int tcp_input_route(void* ctx, const uint8_t* frame, uint16_t off,
+                           uint16_t plen, void* segp, uint16_t dport) {
+    struct netstack_ctx* c = (struct netstack_ctx*)ctx;
+    net_tcp_seg* seg = (net_tcp_seg*)segp;
+    int i;
+    /* [debug] TCP 段到达: 'T' + flags 低 nibble */
+    {
+        char dbg[4];
+        dbg[0] = 'T';
+        dbg[1] = (char)('0' + (seg->flags & 0xF));
+        dbg[2] = '\n';
+        sys_call(SYS_WRITE, 20, (long long)(unsigned long long)dbg, 3, 0);
+    }
+    for (i = 0; i < NS_SOCK_MAX; i++) {
+        if (c->socks[i].used && c->socks[i].pcb.local_port == dport) {
+            net_tcp_input(&c->socks[i].pcb, seg);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void netstack_main(void)
 {
     struct netstack_ctx *c;
@@ -373,6 +429,12 @@ void netstack_main(void)
         sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS INIT FAIL\n", 13, 0);
         goto out;
     }
+
+    /* [fix] 注册 TCP 输入路由回调 (socket 表按 dport 分发) */
+    c->stack.tcp_route_fn = tcp_input_route;
+    c->stack.tcp_route_ctx = c;
+    c->stack.dbg_hook = frame_dbg;
+    c->stack.dbg_ctx = c;
 
     sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
 
@@ -465,8 +527,10 @@ void netstack_main(void)
                                  * 不能传 NULL (会触发 CR2=0 页错误)。用配置 IP
                                  * 与零地址初始化, CONNECT 时再填真实对端。 */
                                 unsigned char zero_ip[4] = {0, 0, 0, 0};
+                                /* [fix] 用 tcp_sock_send 而非裸 plat_send_frame:
+                                 * 后者不填以太网头, 导致发出去的 SYN MAC 全零。 */
                                 net_tcp_init(&c->socks[i].pcb, CFG_IP, zero_ip,
-                                            0, 0, plat_rand(c), plat_send_frame, c);
+                                            0, 0, plat_rand(c), tcp_sock_send, c);
                             }
                             {
                                 long long er = sys_call(SYS_EP_CREATE, 0, 0, 0, 0);
@@ -506,6 +570,9 @@ void netstack_main(void)
                                 memcpy(c->socks[i].pcb.remote_ip, ipb, 4);
                             }
                             c->socks[i].pcb.remote_port = port;
+                            /* [fix] 本地端口必须非零 (sport=0 的 SYN 非法),
+                             * 按 socket 槽位分配临时端口 */
+                            c->socks[i].pcb.local_port = (uint16_t)(40100u + (unsigned)i);
                             status = net_tcp_connect(&c->socks[i].pcb, plat_now(c));
                             break;
                         }

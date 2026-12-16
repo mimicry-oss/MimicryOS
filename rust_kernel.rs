@@ -112,10 +112,34 @@ extern "C" {
     fn asm_invlpg(addr: u64);
 }
 
-/* ---- ioport.S 提供的 32 位端口原语（网络规范 N2）---- */
+/* ---- ioport.S 提供的端口原语（网络规范 N2）---- */
 extern "C" {
     fn port_inl(port: u16) -> u32;
     fn port_outl(port: u16, val: u32);
+}
+
+// [fix netdrv] 内联 8/16 位端口 I/O: ChipCmd(0x37) 是字节寄存器,
+// 用 inl/outl 访问会被 QEMU 拒绝 (Invalid ... size 4)。不依赖 ioport.S,
+// 避免其交叉 gcc -m64 重编问题。
+#[inline(always)]
+unsafe fn io_inb(port: u16) -> u32 {
+    let v: u8;
+    core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nostack));
+    v as u32
+}
+#[inline(always)]
+unsafe fn io_inw(port: u16) -> u32 {
+    let v: u16;
+    core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nostack));
+    v as u32
+}
+#[inline(always)]
+unsafe fn io_outb(port: u16, val: u32) {
+    core::arch::asm!("out dx, al", in("al") (val as u8), in("dx") port, options(nostack));
+}
+#[inline(always)]
+unsafe fn io_outw(port: u16, val: u32) {
+    core::arch::asm!("out dx, ax", in("ax") (val as u16), in("dx") port, options(nostack));
 }
 
 
@@ -1339,7 +1363,7 @@ const NETDRV_LINK: u64 = 0x0400_0000;  // 链接地址 (规范 §8)
 const NETDRV_RUN: u64 = 0x004A_0000;   // 运行基址 (MFS 栈之后的已验证区域)
 const NETDRV_STACK: u64 = 0x004C_0000;
 // 令牌段在平坦镜像内的偏移 (netdrv/link.ld 的 .netdrv_tokens 段)
-const NETDRV_TOKEN_OFF: u64 = 0x5B0;
+const NETDRV_TOKEN_OFF: u64 = 0x1000;  /* [fix] 与 netdrv link.ld 固定偏移对齐 (0x700 随代码增长重叠, 再挪 4KB) */
 
 unsafe fn spawn_netdrv_app() -> u64 {
     let blob: &[u8] = include_bytes!("netdrv/netdrv.bin");
@@ -1826,7 +1850,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd13→行30 / fd14→行31 (快照客户端),
         // fd15→行32 (协议栈服务), fd19→行36 (激活进程), fd20→行37 (调试)
         // fd21→行38, fd22→行39 (调试)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 22 {
+        // [netdrv 调试] fd23→行18, fd24→行19, fd25→行26 (驱动 TX 探针专用, 避开 006 启动输出行)
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 26 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1849,6 +1874,10 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 20 => 37,   // 调试 (netstack 专用)
                 21 => 38,   // 调试
                 22 => 39,   // 调试
+                23 => 18,   // netdrv TX 收片日志 (行18 空闲)
+                24 => 19,   // netdrv TX 心跳/TA/TB (行19 空闲)
+                25 => 26,   // netdrv 启动探针 (行26 空闲)
+                26 => 27,   // netdrv RX 寄存器探针 (行27 空闲)
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2101,9 +2130,10 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 return 0;
             }
             let size = f.rdx as u32;
+            // [fix netdrv] 按宽度分派到 inb/inw/inl, 避免 8 位寄存器用 inl 被 QEMU 拒绝
             let val: u64 = match size {
-                1 => (unsafe { port_inl(port) } & 0xFF) as u64,
-                2 => (unsafe { port_inl(port) } & 0xFFFF) as u64,
+                1 => (unsafe { io_inb(port) }) as u64,
+                2 => (unsafe { io_inw(port) }) as u64,
                 4 => (unsafe { port_inl(port) }) as u64,
                 _ => { f.rax = u64::MAX; return 0; }
             };
@@ -2121,9 +2151,10 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             }
             let size = f.rdx as u32;
             let value = f.r10 as u32;
+            // [fix netdrv] 按宽度分派到 outb/outw/outl
             match size {
-                1 => unsafe { port_outl(port, value & 0xFF) },
-                2 => unsafe { port_outl(port, value & 0xFFFF) },
+                1 => unsafe { io_outb(port, value & 0xFF) },
+                2 => unsafe { io_outw(port, value & 0xFFFF) },
                 4 => unsafe { port_outl(port, value) },
                 _ => { f.rax = u64::MAX; return 0; }
             }

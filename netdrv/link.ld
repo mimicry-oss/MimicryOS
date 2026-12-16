@@ -22,8 +22,11 @@ SECTIONS
         *(.rodata*)
     }
 
-    /* 令牌段: 固定在已知偏移, 内核按符号名定位后写入
-     * 链接脚本导出 __netdrv_token_off, 内核 include 后据此填值 */
+    /* 令牌段: 固定 VMA 偏移 0x1000 (内核 NETDRV_TOKEN_OFF 硬编码对应)。
+     * [fix] 此前段为空被链接器丢弃, 内核却按 0x5B0 写令牌 — 恰好补丁了
+     * tx_poll 的活代码 (rep movsb 处页错误的真因)。固定偏移 + 段内
+     * 放真实内容, 双向对齐。 */
+    . = 0x401000;
     .netdrv_tokens : {
         __netdrv_tokens_start = .;
         *(.netdrv_tokens*)

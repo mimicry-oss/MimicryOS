@@ -57,6 +57,14 @@ typedef struct net_stack {
     net_tcp_pcb tcp;
     /* TCP 发送回调上下文: 放结构体内, 避免静态存储 (规范 §8 不依赖 .bss) */
     struct { struct net_stack* s; } tcp_ctx;
+    /* [fix] TCP 输入路由回调: 多 socket 时按 dport 分发到对应 pcb
+     * (netstack_main 提供); 未设置走 v1 单连接 (s->tcp) */
+    int (*tcp_route_fn)(void* ctx, const uint8_t* frame, uint16_t off,
+                        uint16_t plen, void* seg, uint16_t dport);
+    void* tcp_route_ctx;
+    /* [debug] 帧类型钩子 */
+    void (*dbg_hook)(void* ctx, char kind);
+    void* dbg_ctx;
     /* 待处理的 DNS 查询（HTTP 用） */
     net_dns  dns_q;
     uint8_t  dns_ip[4];
