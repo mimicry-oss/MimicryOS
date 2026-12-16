@@ -126,6 +126,13 @@ int net_tcp_input(net_tcp_pcb* pcb, const net_tcp_seg* seg)
         /* 发 ACK 完成三次握手 */
         if (tcp_emit(pcb, NET_TCP_ACK, 0, 0) < 0) return TCP_EINVAL;
         pcb->state = TCP_ESTABLISHED;
+        /* [fix] 握手完成后补发 SYN_SENT 期间缓冲的待发数据 */
+        if (pcb->tx_valid && pcb->tx_len > 0) {
+            if (tcp_emit(pcb, NET_TCP_PSH | NET_TCP_ACK, pcb->tx_buf, pcb->tx_len) < 0)
+                return TCP_EINVAL;
+            pcb->tx_sent = pcb->tx_len;
+            pcb->snd_nxt += pcb->tx_len;
+        }
         return TCP_OK;
 
     case TCP_ESTABLISHED:
@@ -182,8 +189,20 @@ int net_tcp_input(net_tcp_pcb* pcb, const net_tcp_seg* seg)
 
 int net_tcp_send(net_tcp_pcb* pcb, const void* data, uint16_t len)
 {
-    if (!pcb || pcb->state != TCP_ESTABLISHED) return TCP_ECLOSED;
-    if (!data || len == 0 || len > sizeof(pcb->tx_buf)) return TCP_EINVAL;
+    if (!pcb || len == 0 || len > sizeof(pcb->tx_buf)) return TCP_EINVAL;
+    /* [fix] 连接建立前(SYN_SENT)收到的数据先缓冲, 握手完成后补发:
+     * dl_main 在 CONNECT 返回后立即发 GET, 此时 SYN-ACK 未到,
+     * 原逻辑直接返回 TCP_ECLOSED 丢弃, 导致 HTTP GET 永不发出。 */
+    if (pcb->state == TCP_SYN_SENT) {
+        /* [fix] 追加语义: 数据可经多次门铃分批到达, 不覆盖已缓冲内容 */
+        if (len > (unsigned)(sizeof(pcb->tx_buf) - pcb->tx_len))
+            return TCP_EINVAL;
+        memcpy(pcb->tx_buf + pcb->tx_len, data, len);
+        pcb->tx_len = (uint16_t)(pcb->tx_len + len);
+        pcb->tx_valid = 1;
+        return TCP_OK;
+    }
+    if (pcb->state != TCP_ESTABLISHED) return TCP_ECLOSED;
     memcpy(pcb->tx_buf, data, len);
     pcb->tx_len = len;
     pcb->tx_valid = 1;

@@ -179,26 +179,31 @@ static inline long long sys_call(long long nr, long long a1, long long a2,
 #define NS_OP_CONNECT 2
 #define NS_OP_CLOSE   4
 #define NS_OP_STATUS  5
-#define NS_OP_DATA    6    /* 数据面: 应用→栈 发送数据 */
+#define NS_OP_DATA    6    /* 数据面: 应用→栈 发送数据 (旧 IPC 路径, 保留兼容) */
+#define NS_OP_TXAVAIL 7    /* 规范 §5.4 通知: app→栈, TX 环由空变非空 */
+#define NS_OP_RXAVAIL 8    /* 规范 §5.4 通知: 栈→app, RX 环由空变非空 */
 
-/* 规范 §5.4: 64B 环头 + 发送环 + 接收环, 两环平分剩余空间 */
+/* 规范 §5.4/§6: 每套接字一个共享内存对象 (vmo.asm 固定 16 KiB),
+ * 头 64 字节, 其余平分给发送环 (app→栈) 与接收环 (栈→app)。 */
+#define NS_VMO_SIZE   16384
 #define NS_RING_HDR   64
-#define NS_RING_SIZE  4096
-#define NS_RING_DATA  (NS_RING_SIZE - NS_RING_HDR)
-#define NS_RING_HALF  (NS_RING_DATA / 2)
-/* 环头布局: 0=snd_wpos 4=snd_rpos 8=rcv_wpos 12=rcv_rpos 16=flags */
-#define NS_RING_SND_W 0
-#define NS_RING_SND_R 4
-#define NS_RING_RCV_W 8
-#define NS_RING_RCV_R 12
-#define NS_RING_FLAGS 16
-#define NS_RING_NOTIFY 1u   /* 有数据/有空间通知 */
+#define NS_RING_HALF  ((NS_VMO_SIZE - NS_RING_HDR) / 2)   /* 8160 */
+#define NS_RING_TX_OFF NS_RING_HDR                        /* 发送环数据区 */
+#define NS_RING_RX_OFF (NS_RING_HDR + NS_RING_HALF)       /* 接收环数据区 */
+/* 环头布局: 0=magic 4=snd_wpos 8=snd_rpos 12=rcv_wpos 16=rcv_rpos 20=ringsz */
+#define NS_RING_MAGIC 0
+#define NS_RING_SND_W 4
+#define NS_RING_SND_R 8
+#define NS_RING_RCV_W 12
+#define NS_RING_RCV_R 16
+#define NS_RING_RINGSZ 20
+#define NS_RING_MAGIC_V 0x3152534Eu   /* 'NSR1' 小端 */
 
 struct ns_socket {
     net_tcp_pcb  pcb;
     unsigned int ep;        /* 应用持有的套接字端点 */
-    unsigned int vmo;       /* 共享内存环 (规范 §5.4) */
-    unsigned char ring[NS_RING_SIZE]; /* 环镜像: 服务端读写位置 */
+    unsigned int vmo;       /* VMO 槽号 (getaddr 的 deref 句柄, 规范 N6) */
+    unsigned long long vmo_base; /* VMO 恒等基址 (vmo.asm 返回 64 位) */
     int          used;
 };
 
@@ -218,6 +223,58 @@ struct netstack_ctx {
     unsigned long long tick;       /* 时间源 */
     unsigned int   rnd;           /* 随机源状态 */
 };
+
+/* ---- 规范 §5.4 环形缓冲操作 ----
+ * 位置是自由递增的 u32 计数; used = wpos - rpos (u32 回绕安全)。
+ * 生产者只写 wpos, 消费者只写 rpos; 单生产者单消费者。
+ * 规范 §5.4: 越界、回退或超出环大小的位置一律视为应用出错。 */
+
+/* 位置合法性: 不回退且积压不超环容量 */
+static int ns_ring_sane(unsigned w, unsigned r) {
+    if (w < r) return 0;                 /* 回退 */
+    if (w - r > (unsigned)NS_RING_HALF) return 0;  /* 超出环大小 */
+    return 1;
+}
+
+/* 读环头 u32 */
+static unsigned ns_ring_rd32(unsigned char *base, unsigned off) {
+    return (unsigned)base[off] | ((unsigned)base[off + 1] << 8)
+         | ((unsigned)base[off + 2] << 16) | ((unsigned)base[off + 3] << 24);
+}
+
+/* 写环头 u32 */
+static void ns_ring_wr32(unsigned char *base, unsigned off, unsigned v) {
+    base[off] = (unsigned char)(v & 0xFF);
+    base[off + 1] = (unsigned char)((v >> 8) & 0xFF);
+    base[off + 2] = (unsigned char)((v >> 16) & 0xFF);
+    base[off + 3] = (unsigned char)((v >> 24) & 0xFF);
+}
+
+/* 向环写 n 字节 (调用方先验 used + n <= HALF); 支持环绕两段拷贝 */
+static void ns_ring_put(unsigned char *base, unsigned data_off,
+                        unsigned wpos, const unsigned char *src, unsigned n) {
+    unsigned idx = wpos % (unsigned)NS_RING_HALF;
+    unsigned tail = (unsigned)NS_RING_HALF - idx;
+    if (n <= tail) {
+        memcpy(base + data_off + idx, src, n);
+    } else {
+        memcpy(base + data_off + idx, src, tail);
+        memcpy(base + data_off, src + tail, n - tail);
+    }
+}
+
+/* 从环读 n 字节 (调用方先验 used >= n); 支持环绕两段拷贝 */
+static void ns_ring_get(unsigned char *base, unsigned data_off,
+                        unsigned rpos, unsigned char *dst, unsigned n) {
+    unsigned idx = rpos % (unsigned)NS_RING_HALF;
+    unsigned tail = (unsigned)NS_RING_HALF - idx;
+    if (n <= tail) {
+        memcpy(dst, base + data_off + idx, n);
+    } else {
+        memcpy(dst, base + data_off + idx, tail);
+        memcpy(dst + tail, base + data_off, n - tail);
+    }
+}
 
 /* ---- 平台接口实现 ---- */
 
@@ -516,6 +573,7 @@ void netstack_main(void)
 
                 unsigned int status = 0;
                 unsigned int value = 0;
+                unsigned int resp_cap = 0;  /* 应答随行的能力 (规范 N6): SOCKET 回套接字端点 */
 
                 if (op == NS_OP_SOCKET) {
                     /* 创建套接字 (规范 §5.3): flags 位0 = TCP */
@@ -539,19 +597,46 @@ void netstack_main(void)
                                 else { status = -12; break; }
                             }
                             {
+                                /* 规范 §5.4/§6: VMO 固定 16 KiB (vmo.asm)。
+                                 * create 返回 64 位恒等基址 (内核高半区, 符号解释
+                                 * 为负 — 不能用 >0 判成功)。vmo.asm 不返回槽号,
+                                 * 用 getaddr(10) 逐一探测匹配求槽号 (规范 N6:
+                                 * 槽号即 VMO 能力句柄, 随应答交予应用)。 */
                                 long long vr = sys_call(SYS_VMO_CREATE, 4, 0, 0, 0);
-                                /* [fix] VMO 基址在内核高半区, 按 long long 符号解释
-                                 * 是负数 — 不能用 >0 判成功 (userland 用 u64 无此问题)。
-                                 * 数据面当前走 IPC, vmo 字段预留给规范 §5.4 环形缓冲,
-                                 * 创建失败也不阻断 socket 创建。 */
+                                c->socks[i].vmo = 0;
+                                c->socks[i].vmo_base = 0;
                                 if (vr != 0 && vr != -1) {
-                                    c->socks[i].vmo = (unsigned int)(unsigned long long)vr;
-                                } else {
-                                    c->socks[i].vmo = 0;
+                                    int s;
+                                    c->socks[i].vmo_base = (unsigned long long)vr;
+                                    for (s = 0; s < 8; s++) {
+                                        long long gr = sys_call(10, s, 0, 0, 0);
+                                        if (gr != -1
+                                            && (unsigned long long)gr == c->socks[i].vmo_base) {
+                                            c->socks[i].vmo = (unsigned int)s;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            {
+                                /* 初始化环头 (规范 §5.4): magic + ringsz,
+                                 * 双环位置全 0 = 空。VMO 恒等映射, 直接读写。 */
+                                unsigned char *vb =
+                                    (unsigned char *)(unsigned long long)c->socks[i].vmo_base;
+                                if (vb) {
+                                    ns_ring_wr32(vb, NS_RING_MAGIC, NS_RING_MAGIC_V);
+                                    ns_ring_wr32(vb, NS_RING_RINGSZ, NS_RING_HALF);
                                 }
                             }
                             c->socks[i].used = 1;
+                            /* 规范 §5.3: 应答带回套接字端点能力与共享内存对象能力。
+                             * value = 服务端端点令牌 (CONNECT arg0 匹配用, 既有约定);
+                             * IPC cap 字段 = grant 给应用的套接字端点能力 (数据面门铃);
+                             * VMO 槽号由应用扫描 getaddr 定位 'NSR1' 环头。
+                             * [已记录偏差] v1 内核网关只桥接主端点, CONNECT 等控制
+                             * 操作仍走主端点 (规范 §5.3 要求发套接字端点)。 */
                             value = c->socks[i].ep;
+                            resp_cap = c->socks[i].ep;
                             break;
                         }
                     }
@@ -627,9 +712,72 @@ void netstack_main(void)
                 resp[20] = 'N'; resp[21] = 'S'; resp[22] = 'T';
 
                 sys_call(SYS_IPC_SEND, (long long)c->main_ep,
-                         (long long)(unsigned long long)resp, 48, 0);
+                         (long long)(unsigned long long)resp, 48,
+                         (long long)resp_cap);
                 c->skip_recv = 1;  /* 应答回发, 跳过下一轮收防自激 */
             }
+            }
+        }
+
+        /* 规范 §5.4 通知: 轮询各套接字端点的门铃 (非阻塞)。
+         * 通道双向共享: app 发 TXAVAIL, 栈发 RXAVAIL;
+         * 各自按 op 过滤, 丢弃自己的回声。 */
+        {
+            int si;
+            for (si = 0; si < NS_SOCK_MAX; si++) {
+                if (!c->socks[si].used || !c->socks[si].vmo_base) continue;
+                for (;;) {
+                    unsigned long long blen = 0;
+                    unsigned int bcap = 0;
+                    long long br;
+                    unsigned char bmsg[48];
+                    unsigned int bop;
+                    unsigned char *vb;
+                    unsigned w, r;
+                    {
+                        register long long cap_ptr __asm__("r8") =
+                            (long long)(unsigned long long)&bcap;
+                        __asm__ volatile (
+                            "int $0x80"
+                            : "=a"(br)
+                            : "a"((long long)SYS_IPC_RECV_NB),
+                              "D"((long long)c->socks[si].ep),
+                              "S"((long long)(unsigned long long)bmsg),
+                              "d"((long long)(unsigned long long)&blen),
+                              "r"(cap_ptr)
+                            : "%rcx", "%r11", "memory");
+                    }
+                    if (br != 0) break;              /* 通道空 */
+                    bop = (unsigned int)bmsg[0]
+                        | ((unsigned int)bmsg[1] << 8)
+                        | ((unsigned int)bmsg[2] << 16)
+                        | ((unsigned int)bmsg[3] << 24);
+                    if (bop == NS_OP_RXAVAIL) continue;  /* 自己的回声 */
+                    /* TXAVAIL (或 app 消息): 排空发送环 */
+                    vb = (unsigned char *)(unsigned long long)c->socks[si].vmo_base;
+                    w = ns_ring_rd32(vb, NS_RING_SND_W);
+                    r = ns_ring_rd32(vb, NS_RING_SND_R);
+                    if (!ns_ring_sane(w, r)) {
+                        /* 规范 §5.4: 位置越界/回退 = 应用出错, 关闭套接字 */
+                        net_tcp_close(&c->socks[si].pcb);
+                        c->socks[si].used = 0;
+                        break;
+                    }
+                    while (w > r) {
+                        unsigned char stage[512];
+                        unsigned n = w - r;
+                        int sr;
+                        if (n > sizeof(stage)) n = sizeof(stage);
+                        if (n > sizeof(c->socks[si].pcb.tx_buf))
+                            n = sizeof(c->socks[si].pcb.tx_buf);
+                        ns_ring_get(vb, NS_RING_TX_OFF, r, stage, n);
+                        sr = net_tcp_send(&c->socks[si].pcb, stage,
+                                          (unsigned short)n);
+                        if (sr != TCP_OK) break;     /* 连接未就绪/出错 */
+                        r += n;
+                        ns_ring_wr32(vb, NS_RING_SND_R, r);
+                    }
+                }
             }
         }
 
@@ -643,20 +791,35 @@ void netstack_main(void)
             }
         }
 
-        /* 数据面: 栈→应用 把 rx_buf 新数据经 socket 端点推送 (规范 §5.4) */
+        /* 数据面 (规范 §5.4): TCP 收到的字节写入套接字 VMO 接收环,
+         * 推进 rcv_wpos, 再向 app 发 RXAVAIL 通知。 */
         {
             int i;
             for (i = 0; i < NS_SOCK_MAX; i++) {
-                if (c->socks[i].used && c->socks[i].pcb.rx_len > 0) {
-                    unsigned char dp[528];
-                    unsigned short dlen = c->socks[i].pcb.rx_len;
-                    dp[0] = (unsigned char)(NS_OP_DATA & 0xFF);
-                    dp[1] = (unsigned char)((NS_OP_DATA >> 8) & 0xFF);
-                    dp[2] = (unsigned char)((NS_OP_DATA >> 16) & 0xFF);
-                    dp[3] = (unsigned char)((NS_OP_DATA >> 24) & 0xFF);
-                    memcpy(dp + 4, c->socks[i].pcb.rx_buf, dlen);
-                    sys_call(SYS_IPC_SEND, (long long)c->socks[i].ep,
-                             (long long)(unsigned long long)dp, 4 + dlen, 0);
+                if (c->socks[i].used && c->socks[i].pcb.rx_len > 0
+                    && c->socks[i].vmo_base) {
+                    unsigned char *vb =
+                        (unsigned char *)(unsigned long long)c->socks[i].vmo_base;
+                    unsigned w = ns_ring_rd32(vb, NS_RING_RCV_W);
+                    unsigned r = ns_ring_rd32(vb, NS_RING_RCV_R);
+                    unsigned n = c->socks[i].pcb.rx_len;
+                    if (ns_ring_sane(w, r)
+                        && w - r + n <= (unsigned)NS_RING_HALF) {
+                        ns_ring_put(vb, NS_RING_RX_OFF, w,
+                                    c->socks[i].pcb.rx_buf, n);
+                        ns_ring_wr32(vb, NS_RING_RCV_W, w + n);
+                        /* §5.4 通知: 环由空变非空, 发一条门铃 */
+                        {
+                            unsigned char bell[48];
+                            memset(bell, 0, sizeof(bell));
+                            bell[0] = (unsigned char)(NS_OP_RXAVAIL & 0xFF);
+                            bell[1] = (unsigned char)((NS_OP_RXAVAIL >> 8) & 0xFF);
+                            sys_call(SYS_IPC_SEND, (long long)c->socks[i].ep,
+                                     (long long)(unsigned long long)bell, 48, 0);
+                        }
+                    }
+                    /* 环满/位置非法: 本批丢弃 (校验失败按 §5.4 属应用出错;
+                     * v1 响应远小于环容量, 实际不会触发) */
                     c->socks[i].pcb.rx_len = 0;
                 }
             }

@@ -92,6 +92,10 @@ _start:
     int $0x80
     mov %eax, %r12d
     mov %r12d, -16(%rbp)
+    /* [fix] RX 端点全局副本: -16(%rbp) 在主循环中被 syscall 破坏
+     * (实测读到代码地址 0x4a0439), 导致 frame_forward 用错误端点
+     * IPC_SEND 返回 -1, netstack 永远收不到 ARP/SYN-ACK。 */
+    mov %r12d, L_rx_ep(%rip)
 
     /* 取帧通道端点令牌 (TX 方向: 协议栈→驱动), 网络规范 4.2 的第二条单向通道 */
     mov $5, %edi
@@ -496,22 +500,32 @@ L_recv_none:
  *     u16 len(1..44) u8 data[44]
  * ======================================================================= */
 frame_forward:
-    mov %ecx, %edx              /* 总长 */
+    /* [fix] 总长必须存独立变量: 原代码把它放 edx, 但循环内 SYS_IPC_SEND
+     * 前 `mov $48,%edx` 把 edx 覆盖成消息大小, 导致末尾 `cmp %edx,%r8d`
+     * 拿 48 当总长 — 60 字节帧被拆成 44+4=48, netstack 重组后 <60 丢弃,
+     * 网关 ARP/SYN-ACK 全部收不到。 */
+    mov %ecx, L_fw_total(%rip)
+    mov %ecx, %edx              /* 本片计算用的剩余基数 */
     mov L_buf(%rip), %rsi       /* 源 */
     mov L_msgbuf(%rip), %rdi    /* 消息区 */
     xor %r8d, %r8d              /* 已发字节 */
 
 1:
-    /* 本片长度 = min(44, 剩余) */
-    mov %edx, %ecx
+    /* 本片长度 = min(44, 剩余); 用 L_fw_total 而非 edx
+     * (edx 被 SYS_IPC_SEND 的 $48 污染) */
+    mov L_fw_total(%rip), %ecx
     sub %r8d, %ecx
     cmp $44, %ecx
     jbe 2f
     mov $44, %ecx
 2:
     mov L_msgbuf(%rip), %rdi
-    cmp $44, %ecx
-    jne 3f
+    /* [fix] 起始片判定: 帧 offset==0 (r8==0), 不是"片长==44"。
+     * 原条件导致 3 片以上的帧中间满 44 字节的片也被标 START,
+     * netstack 重组被反复重置, 只剩末片 (<60) 丢弃 —
+     * 60B 帧 (44+16) 碰巧能过, 133B HTTP 响应帧全丢。 */
+    test %r8d, %r8d
+    jnz 3f
     movb $1, (%rdi)             /* kind = 起始片 */
     jmp 4f
 3:
@@ -530,16 +544,17 @@ frame_forward:
     cld
     rep movsb
 
-    /* 末片: flags bit0 = 1 */
+    /* 末片: flags bit0 = 1 (同样用 L_fw_total, 不能用被污染的 edx) */
     mov L_msgbuf(%rip), %rdi
     mov %r8d, %r10d
     add %r9d, %r10d
-    cmp %edx, %r10d
+    mov L_fw_total(%rip), %ecx
+    cmp %ecx, %r10d
     jne 5f
     movb $1, 1(%rdi)
 5:
     /* SYS_IPC_SEND(4): rdi=端点令牌 rsi=消息 rdx=48 */
-    mov -16(%rbp), %edi
+    mov L_rx_ep(%rip), %edi
     mov L_msgbuf(%rip), %rsi
     mov $48, %edx
     mov $SYS_IPC_SEND, %eax
@@ -548,7 +563,8 @@ frame_forward:
     je L_fw_retry
 
     add %r9d, %r8d
-    cmp %edx, %r8d
+    mov L_fw_total(%rip), %ecx
+    cmp %ecx, %r8d
     jb 1b
     ret
 
@@ -582,8 +598,7 @@ tx_poll:
     cmp $-1, %rax
     je L_tx_none
 
-    /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4
-     * L_msgbuf 存的是消息区指针 */
+    /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4 */
     mov L_msgbuf(%rip), %r13
     movzbl 0(%r13), %ebx        /* kind */
     movzbl 1(%r13), %r14d       /* flags */
@@ -643,8 +658,6 @@ L_tx_out:
     pop %rbx
     ret
 
-/* ---- nic_send: 把重组好的帧写进 TX 缓冲并启动发送 ----
- * RTL8139: 写 TSAD0 = 物理地址, TSD0 = 长度, 清 TSD0 的 OWN 位启动 */
 nic_send:
     push %rbx
     push %r12
@@ -664,21 +677,25 @@ nic_send:
     cld
     rep movsb
 
-    /* TSAD0 = TX 缓冲物理地址 */
-    mov %r12d, %edi
-    add $RTL_TSAD0, %edi
-    /* [fix] TSAD0 = TX 物理地址。内核 SYS_DMA_ADDR 写出的 phys 值有误
-     * (实测为 0xc), 而 virt 值正确 (0x2102000); 恒等映射下二者相同,
-     * 故直接用 L_tx_virt 作为物理地址写网卡。 */
+    /* [fix] TX 描述符轮转: RTL8139 有 4 组 TSAD/TSD, QEMU 内部维护
+     * 发送指针; 反复写同一组 (0) 在首次发送后不再触发发送 —
+     * 实测第二次 ARP reply 的 TSD0 写回 60/TOK 未置, 帧不出网卡。
+     * 按 0..3 轮转, 与 Linux 8139too 驱动一致。 */
+    mov L_tx_desc(%rip), %ebx
+    and $3, %ebx
+
+    /* TSAD(n) = TX 缓冲物理地址 */
+    lea RTL_TSAD0(%r12,%rbx,4), %edi
     mov L_tx_virt(%rip), %rax
     mov %eax, %esi
     call sys_outl
 
-    /* TSD0 = 长度 (低 13 位), 写长度即启动发送 */
-    mov %r12d, %edi
-    add $RTL_TSD0, %edi
+    /* TSD(n) = 长度 (低 13 位), 写长度即启动发送 */
+    lea RTL_TSD0(%r12,%rbx,4), %edi
     mov %r14d, %esi
     call sys_outl
+
+    incl L_tx_desc(%rip)        /* 推进到下一描述符 */
 
     mov $1, %eax
     jmp L_ns_out
@@ -706,6 +723,9 @@ L_tx_virt:   .quad 0
 L_buf:       .quad 0
 L_msgbuf:    .quad 0
 L_tx_ep:     .quad 0        /* 帧通道 TX 方向端点 (协议栈→驱动) */
+L_rx_ep:     .long 0        /* [fix] RX 端点全局副本 */
+L_fw_total:  .long 0        /* [fix] frame_forward 总长 (避免被 IPC 消息大小覆盖) */
+L_tx_desc:   .long 0        /* [fix] TX 描述符轮转游标 0..3 */
 L_rx2_buf:   .quad 0        /* 重组缓冲: 协议栈→驱动 方向收到的整帧 */
 L_rx2_len:   .long 0        /* 已拼出的字节数 */
 L_tx_frame_len: .long 0     /* tx_poll 帧长暂存 (调试写屏会改 rax) */
