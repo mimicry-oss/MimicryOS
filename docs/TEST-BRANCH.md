@@ -111,3 +111,18 @@ rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 
 test 对 main 的侵入只有 kernel.c 的钩子 (24 处 [test] 标记) + Makefile + docs/。
 要合流：`git merge test` 冲突面极小；不合流也可独立演进（CI 全绿）。
+
+## 89 轮状态快照 (2026-12-17)
+
+- **Scope 5 四进程链全线打通**: dl(HTTP GET×2) → vf(SHA-256 校验) →
+  unpack(MFS 写 /mimicry/store) → act(世代切换 /mimicry/gen)。
+  实测: DL READY / VF 校验吻合 / UP OK 28 / ACT GENERATION OK。
+- **mfs.bin 工具链变更**: MSVC 产物在 guest 内路径类 IPC -22 (三重
+  验证坐实), 改用 Linux GCC 构建 (mfs/build_gcc.sh, SysV ABI 桩)。
+  build.yml 的 mfs-flat 已切换, 回提交作业停用。
+- **内核修复累计 (76-89 轮)**: 睡眠表 8→24; NS/MFS 网关在途忙 -1→-4;
+  MFS 通道号移 C 侧; netdrv 起始片判定; 网络临时端口计数器;
+  TCP SYN_SENT 追加; SLEEP 参数寄存器; Makefile mfs.bin/layout.bin
+  依赖; 网络数据面按规范 §5.4 重写 (VMO 双环)。
+- 规范对照审计: docs/1.0-SPEC-AUDIT.md (19 符合 / 17 偏差无影响 /
+  C 类已解决)。

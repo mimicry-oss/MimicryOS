@@ -124,3 +124,14 @@ NO_EXEC=1<<63（PRESENT 自动置位）。
 4. ⬜ 缺页处理路径
 5. ⬜ fork 的深拷贝 + COW 引用计数
 6. ✅ 用户态地址空间模板（aspace::new_user，待 CR3 切换解锁）
+
+## 附录: 89 轮 mfs.bin 工具链记录
+
+- mfs.bin 原为 MSVC (/Za /kernel /O1) 产物; 89 轮实测其在 guest 内
+  对路径类 IPC (OPEN/MKDIR/CLOSE) 一律 -22 EINVAL, 而宿主机 GCC
+  同源码同请求全部正确。差异机制未定位 (疑似 MSVC 代码生成),
+  已改用 Linux GCC 构建 (mfs/build_gcc.sh): SysV ABI 系统调用桩
+  (原桩为 Win64 序列)、平坦布局 .text@0x401000、layout.bin 三元组
+  (entry, .bss 起, .bss 大小) 供内核装载清零。
+- 若回归 MSVC: 须先定位代码生成差异 (选项: 反汇编 dispatch、
+  /Za 严格模式重放), 否则四进程链会复现 -22。
