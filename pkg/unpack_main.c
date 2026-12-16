@@ -238,6 +238,22 @@ void unpack_main(void) {
         up_trace('K');
 
         up_trace('K');   /* MKDIR 完成 */
+        /* [金丝雀] CLOSE(0x05, fd=0): 无路径操作, 宿主机语义 = -9 EBADF。
+         * 若 guest 也回 -9 → 请求通道/布局正常, 问题在路径字节;
+         * 若回 -22 → 消息在传输中损坏。 */
+        {
+            memset(req, 0, 48);
+            req[0] = MFS_IPC_CLOSE & 0xFF; req[1] = (MFS_IPC_CLOSE >> 8) & 0xFF;
+            if (mfs_call(mfs_tok, req, 48, resp, &len_out) == 0) {
+                unsigned int st = (unsigned int)resp[0] | ((unsigned int)resp[1] << 8)
+                                | ((unsigned int)resp[2] << 16) | ((unsigned int)resp[3] << 24);
+                for (int k = 7; k >= 0; k--)
+                    up_trace("0123456789ABCDEF"[(st >> (k * 4)) & 0xF]);
+                up_trace('|');
+            } else {
+                up_trace('X'); up_trace('|');
+            }
+        }
         /* OPEN store 文件 (O_CREAT|O_TRUNC|O_WRONLY) */
         unsigned int plen = 0;
         while (STORE_PATH[plen]) plen++;
