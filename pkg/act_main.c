@@ -23,7 +23,8 @@
 
 #define ACT_LOG_FD    19   /* fd19 -> 行36 (专用行) */
 
-#define MFSCLI_TOKEN  0x003FF00CUL
+/* [fix] 同 unpack_main.c: 用实测可用的 U6 快照演示通道 */
+#define MFSCLI_TOKEN  0x003FF010UL
 
 /* MFS IPC op */
 #define MFS_IPC_OPEN   0x01

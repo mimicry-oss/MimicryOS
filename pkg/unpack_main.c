@@ -20,8 +20,12 @@
 
 #define UNPACK_LOG_FD 18   /* fd18 -> 行35 (专用行) */
 
-/* MFS 令牌页 (内核写) */
-#define MFSCLI_TOKEN  0x003FF00CUL
+/* MFS 令牌页 (内核写)。
+ * [fix] 0x3FF00C (shell 客户端通道) 的路径类操作在 guest 内一律 -22
+ * (金丝雀: 无路径 CLOSE(fd=0) 也 -22, 宿主机 -9), 原因未明;
+ * 0x3FF010 (userland6 快照演示通道) 实测可用 (SNAP 行 OK), 其演示
+ * 已完成通道空闲, 改用之。 */
+#define MFSCLI_TOKEN  0x003FF010UL
 
 /* MFS IPC op (mfs.h) */
 #define MFS_IPC_OPEN   0x01

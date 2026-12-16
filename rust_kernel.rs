@@ -495,6 +495,15 @@ pub extern "C" fn rust_cap_derive(parent: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn rust_cap_revoke(slot: u32) -> usize {
+    // [debug] 能力回收轨迹 → 0x2102b00 (槽号 2 字节组)
+    unsafe {
+        static mut RN: u32 = 1;
+        let base = 0x2102b00usize as *mut u8;
+        let n = RN;
+        core::ptr::write_volatile(base.add((n & 0x3F) as usize), (slot & 0xFF) as u8);
+        core::ptr::write_volatile(base.add(((n + 1) & 0x3F) as usize), (slot >> 8) as u8);
+        RN = n + 2;
+    }
     match unsafe { caps_opt() } {
         Some(c) => c.revoke(slot),
         None => 0,
@@ -677,6 +686,13 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
                 }
                 MFS_INFLIGHT = cid0;
                 cid = mfs_srv;
+                // [debug] MFS CLI 路由命中: cid0 + op 渲染到行41 右侧 (fb 可靠)
+                unsafe {
+                    fb_putchar(20, 41, b'0' + ((cid0 >> 4) & 0xF) as u8, 0x00FF00);
+                    fb_putchar(21, 41, b'0' + (cid0 & 0xF) as u8, 0x00FF00);
+                    fb_putchar(22, 41, b'0' + ((*buf.add(0) >> 4) & 0xF) as u8, 0x00FFFF);
+                    fb_putchar(23, 41, b'0' + (*buf.add(0) & 0xF) as u8, 0x00FFFF);
+                }
             } else if cid0 == mfs_srv {
                 // 通道 S 的令牌只写进了 mfs.bin 的令牌页 (0x3FF008), 客户端
                 // 拿不到它 —— 所以凡是从 S 发出的消息必然是服务端应答,
