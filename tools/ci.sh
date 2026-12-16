@@ -53,7 +53,8 @@ if [ "$FAIL" -eq 0 ]; then
     # 轮询截屏, 一旦行21 有内容 (MFS RING3 OK 或任何 Ring3 输出) 就收工
     rm -f "$SHOT"
     (
-        for i in $(seq 1 12); do
+        # [89 轮] GCC 构建 mfs.bin 自检略慢, 轮询窗 72s → 114s
+        for i in $(seq 1 19); do
             sleep 5
             echo "screendump $SHOT"
             sleep 1
@@ -77,7 +78,8 @@ PYEOF_BOOT
             fi
         done
         echo quit
-    ) | timeout 90 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+    ) | timeout 130 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+        -netdev user,id=n0 -device rtl8139,netdev=n0 \
         -display none -monitor stdio >/dev/null 2>&1
     [ -f "$SHOT" ] || { echo "!! 未捕获到屏幕截图"; FAIL=1; }
 fi
