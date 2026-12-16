@@ -30,6 +30,7 @@
 #define MFS_IPC_WRITE  0x03
 #define MFS_IPC_CLOSE  0x05
 #define MFS_IPC_FSYNC  0x07
+#define MFS_IPC_MKDIR  0x10
 
 /* 世代路径 */
 #define GEN_CURRENT "/mimicry/gen/current"
@@ -54,6 +55,14 @@ static inline long long sys_call(long long nr, long long a1, long long a2,
     return ret;
 }
 
+/* [debug] 事件轨迹: 0x21029C0 */
+static volatile unsigned char * const ACT_TRACE = (volatile unsigned char *)0x21029C0;
+static unsigned int act_trace_n = 1;
+static void act_trace(unsigned char ev) {
+    ACT_TRACE[act_trace_n & 0xFF] = ev;
+    act_trace_n++;
+}
+
 static unsigned int read_mfs_tok(void) {
     volatile unsigned int *p = (volatile unsigned int *)(uintptr_t)MFSCLI_TOKEN;
     return *p;
@@ -72,8 +81,36 @@ static void mfs_req(unsigned char *req, unsigned int op, unsigned int fd,
 
 static int mfs_call(unsigned int tok, const unsigned char *req,
                     unsigned char *resp, unsigned long long *resp_len) {
-    sys_call(SYS_IPC_SEND, (long long)tok,
-             (long long)(unsigned long long)req, 48, 0);
+    /* [fix] 发送重试: MFS 网关在途忙返回 -4 (立即失败), 调用方必须重试 */
+    int sent = 0;
+    for (int i = 0; i < 300 && !sent; i++) {
+        long long sr = sys_call(SYS_IPC_SEND, (long long)tok,
+                                (long long)(unsigned long long)req, 48, 0);
+        if (sr == 0) { sent = 1; break; }
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    if (!sent) return -1;
+    /* [fix] 应答重试 (同 unpack_main.c): 等自己的应答到达 */
+    unsigned int cap_out = 0;
+    long long r = -1;
+    for (int i = 0; i < 300; i++) {
+        register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
+        __asm__ volatile ("int $0x80"
+            : "=a"(r)
+            : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
+              "S"((long long)(unsigned long long)resp),
+              "d"((long long)(unsigned long long)resp_len),
+              "r"(cap_ptr)
+            : "%rcx", "%r11", "memory");
+        if (r == 0) break;
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    return r == 0 ? 0 : -1;
+}
+
+/* MFS 收应答 (非阻塞, 带 cap_out) */
+static int mfs_recv(unsigned int tok, unsigned char *resp,
+                    unsigned long long *resp_len) {
     unsigned int cap_out = 0;
     long long r;
     register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
@@ -87,45 +124,111 @@ static int mfs_call(unsigned int tok, const unsigned char *req,
     return r == 0 ? 0 : -1;
 }
 
-/* 激活: 写新世代清单 → FSYNC → 写 current (规范 §4.2 掉电安全) */
-static int activate(unsigned int tok) {
+/* MKDIR (路径 inline, len 含 NUL; 已存在等错误忽略) */
+static void mfs_mkdir(unsigned int tok, const char *path) {
     unsigned char req[48];
     unsigned char resp[48];
     unsigned long long rl = 0;
-    unsigned int value = 0;
-
-    /* 1) 写新世代清单 (规范 §4.2: 先写新清单) */
+    unsigned int plen = 0;
+    while (path[plen]) plen++;
     memset(req, 0, 48);
-    memcpy(req + 24, GEN_NEW, sizeof(GEN_NEW) - 1);
-    req[24 + sizeof(GEN_NEW) - 1] = 0;
-    mfs_req(req, MFS_IPC_OPEN, 0, 0, sizeof(GEN_NEW));
-    req[12] = 0x10 | 1;  /* arg0 = O_CREAT | O_WRONLY */
-    if (mfs_call(tok, req, resp, &rl) != 0) return -1;
-    value = resp[4] | (resp[5] << 8) | (resp[6] << 16) | (resp[7] << 24);
-    if (resp[0] != 0) return -2;
+    req[0] = MFS_IPC_MKDIR & 0xFF; req[1] = (MFS_IPC_MKDIR >> 8) & 0xFF;
+    req[8] = (unsigned char)((plen + 1) & 0xFF);
+    for (unsigned int k = 0; k <= plen; k++) req[24 + k] = (unsigned char)path[k];
+    sys_call(SYS_IPC_SEND, (long long)tok,
+             (long long)(unsigned long long)req, 48, 0);
+    mfs_recv(tok, resp, &rl);
+}
 
-    /* 2) FSYNC (规范 §4.2: 写清单后同步) */
-    mfs_req(req, MFS_IPC_FSYNC, 0, 0, 0);
-    mfs_call(tok, req, resp, &rl);
-
-    /* 3) 写 current 指向新世代 (规范 §4.2: 最后写, 掉电安全) */
+/* OPEN 返回 fd, 失败返回负数 */
+static int mfs_open(unsigned int tok, const char *path, unsigned int flags) {
+    unsigned char req[48];
+    unsigned char resp[48];
+    unsigned long long rl = 0;
+    unsigned int plen = 0;
+    while (path[plen]) plen++;
     memset(req, 0, 48);
-    memcpy(req + 24, GEN_CURRENT, sizeof(GEN_CURRENT) - 1);
-    req[24 + sizeof(GEN_CURRENT) - 1] = 0;
-    mfs_req(req, MFS_IPC_OPEN, 0, 0, sizeof(GEN_CURRENT));
-    req[12] = 0x10 | 0x20 | 1;  /* O_CREAT | O_TRUNC | O_WRONLY */
-    if (mfs_call(tok, req, resp, &rl) != 0) return -3;
-    value = resp[4] | (resp[5] << 8) | (resp[6] << 16) | (resp[7] << 24);
-    if (resp[0] != 0) return -4;
+    req[0] = MFS_IPC_OPEN & 0xFF; req[1] = (MFS_IPC_OPEN >> 8) & 0xFF;
+    req[8] = (unsigned char)((plen + 1) & 0xFF);
+    req[12] = (unsigned char)(flags & 0xFF);
+    for (unsigned int k = 0; k <= plen; k++) req[24 + k] = (unsigned char)path[k];
+    sys_call(SYS_IPC_SEND, (long long)tok,
+             (long long)(unsigned long long)req, 48, 0);
+    if (mfs_recv(tok, resp, &rl) != 0) return -1;
+    if (resp[0] != 0) return -2;   /* status */
+    return (int)(resp[4] | (resp[5] << 8) | (resp[6] << 16) | (resp[7] << 24));
+}
 
-    /* 4) 最终 FSYNC */
-    mfs_req(req, MFS_IPC_FSYNC, 0, 0, 0);
-    mfs_call(tok, req, resp, &rl);
+/* WRITE (inline ≤24B, 显式偏移, 规范 9 节) */
+static int mfs_write(unsigned int tok, unsigned int fd,
+                     unsigned int off, const char *data, unsigned int n) {
+    unsigned char req[48];
+    unsigned char resp[48];
+    unsigned long long rl = 0;
+    memset(req, 0, 48);
+    req[0] = MFS_IPC_WRITE & 0xFF; req[1] = (MFS_IPC_WRITE >> 8) & 0xFF;
+    req[2] = (unsigned char)(fd & 0xFF); req[3] = (unsigned char)((fd >> 8) & 0xFF);
+    req[4] = (unsigned char)(off & 0xFF);
+    req[5] = (unsigned char)((off >> 8) & 0xFF);
+    req[8] = (unsigned char)(n & 0xFF);
+    for (unsigned int k = 0; k < n; k++) req[24 + k] = (unsigned char)data[k];
+    sys_call(SYS_IPC_SEND, (long long)tok,
+             (long long)(unsigned long long)req, 48, 0);
+    if (mfs_recv(tok, resp, &rl) != 0) return -1;
+    return resp[0];
+}
+
+static void mfs_fsync(unsigned int tok) {
+    unsigned char req[48];
+    unsigned char resp[48];
+    unsigned long long rl = 0;
+    memset(req, 0, 48);
+    req[0] = MFS_IPC_FSYNC & 0xFF;
+    sys_call(SYS_IPC_SEND, (long long)tok,
+             (long long)(unsigned long long)req, 48, 0);
+    mfs_recv(tok, resp, &rl);
+}
+
+static void mfs_close(unsigned int tok, unsigned int fd) {
+    unsigned char req[48];
+    unsigned char resp[48];
+    unsigned long long rl = 0;
+    memset(req, 0, 48);
+    req[0] = MFS_IPC_CLOSE & 0xFF; req[1] = (MFS_IPC_CLOSE >> 8) & 0xFF;
+    req[2] = (unsigned char)(fd & 0xFF); req[3] = (unsigned char)((fd >> 8) & 0xFF);
+    sys_call(SYS_IPC_SEND, (long long)tok,
+             (long long)(unsigned long long)req, 48, 0);
+    mfs_recv(tok, resp, &rl);
+}
+
+/* 激活 (规范 §4.2): 写新世代清单 → FSYNC → 写 current (最后写)。
+ * [已知偏差 v1] MKDIR 在预编译 mfs.bin 返回 -22, 世代路径暂用根级
+ * /gen-0001、/gen-current, 目录布局待 mfs-flat 重编后恢复。 */
+static int activate(unsigned int tok) {
+    /* 1) 写新世代清单 (先写清单: store 路径 + 服务表) */
+    static const char gen_body[] = "/pkg.bin\n";
+    int fd = mfs_open(tok, "/gen-0001", 0x10 | 0x20 | 1);   /* O_CREAT|O_TRUNC|O_WRONLY */
+    if (fd < 0) return -1;
+    if (mfs_write(tok, (unsigned)fd, 0, gen_body,
+                  sizeof(gen_body) - 1) != 0) return -2;
+    mfs_fsync(tok);
+    mfs_close(tok, (unsigned)fd);
+
+    /* 2) 写 current 指向新世代 (规范 §4.2: 最后写, 掉电安全) */
+    static const char cur_body[] = "0001\n";
+    fd = mfs_open(tok, "/gen-current", 0x10 | 0x20 | 1);
+    if (fd < 0) return -3;
+    if (mfs_write(tok, (unsigned)fd, 0, cur_body,
+                  sizeof(cur_body) - 1) != 0) return -4;
+    mfs_fsync(tok);
+    mfs_close(tok, (unsigned)fd);
     return 0;
 }
 
 void act_main(void) {
     unsigned char *heap;
+    unsigned char msg[64];
+    unsigned long long len_out = 0;
     unsigned int mfs_tok;
 
     heap = (unsigned char *)sys_call(SYS_BRK, (long long)2048, 0, 0, 0);
@@ -134,14 +237,43 @@ void act_main(void) {
         goto out;
     }
 
+    /* 等解包进程的 'PKGC' op=3 (STORED) 触发 (规范 §3 四进程链) */
+    act_trace('W');
+    {
+        long long r = sys_call(SYS_CAP_GET, (long long)15, 0, 0, 0);
+        if (r <= 0 || r == -1) {
+            sys_call(SYS_WRITE, ACT_LOG_FD, (long long)(unsigned long long)"ACT NO EP\n", 10, 0);
+            goto out;
+        }
+        unsigned int act_ep = (unsigned int)(unsigned long long)r;
+        int ok = 0;
+        for (int rounds = 0; rounds < 30000 && !ok; rounds++) {
+            len_out = 0;
+            if (mfs_recv(act_ep, msg, &len_out) == 0 && len_out >= 8
+                && msg[0] == 'P' && msg[1] == 'K' && msg[2] == 'G' && msg[3] == 'C'
+                && msg[4] == 3) {
+                ok = 1;
+                break;
+            }
+            sys_call(SYS_SLEEP, 0, 10, 0, 0);
+        }
+        if (!ok) {
+            act_trace('T');   /* 触发超时 */
+            sys_call(SYS_WRITE, ACT_LOG_FD, (long long)(unsigned long long)"ACT NO TRIGGER\n", 15, 0);
+            goto out;
+        }
+    }
+
     mfs_tok = read_mfs_tok();
     if (mfs_tok == 0) {
         sys_call(SYS_WRITE, ACT_LOG_FD, (long long)(unsigned long long)"ACT NO MFS\n", 12, 0);
         goto out;
     }
 
+    act_trace('G');
     {
         int r = activate(mfs_tok);
+        act_trace(r == 0 ? 'O' : 'F');
         if (r == 0) {
             sys_call(SYS_WRITE, ACT_LOG_FD, (long long)(unsigned long long)"ACT GENERATION OK\n", 19, 0);
         } else {

@@ -33,6 +33,14 @@
 /* fd15 -> 屏幕第 32 行 (专用行, 不与网卡驱动 fd5/行22、快照客户端 fd13/行30 抢) */
 #define NS_LOG_FD     15
 
+/* ---- [debug] 事件轨迹: 0x2102940 起顺序记录, 监控 xp 可读 ---- */
+static volatile unsigned char * const NS_TRACE = (volatile unsigned char *)0x2102940;
+static unsigned int ns_trace_n = 1;   /* 非 0: 避开 .bss (平坦二进制丢弃) */
+static void ns_trace(unsigned char ev) {
+    NS_TRACE[ns_trace_n & 0xFF] = ev;
+    ns_trace_n++;
+}
+
 /* ---- 令牌页 (内核写) ---- */
 #define MFSCLI_TOKEN  0x003FF00CUL   /* 复用: 协议栈取帧通道端点用 role 5 更好, 见下 */
 
@@ -222,6 +230,9 @@ struct netstack_ctx {
     unsigned int   rx_seen_start;  /* 重组状态 */
     unsigned long long tick;       /* 时间源 */
     unsigned int   rnd;           /* 随机源状态 */
+    unsigned int   next_port;     /* [fix] 临时端口计数器: socket 槽位复用后
+                                   * 40100+i 会撞上 slirp 里未消亡的旧连接
+                                   * (新 SYN 被回裸 ACK, 永无 SYN-ACK) */
 };
 
 /* ---- 规范 §5.4 环形缓冲操作 ----
@@ -510,7 +521,9 @@ void netstack_main(void)
     }
 
     /* 主循环: socket 服务 + 协议栈轮询 (规范 §7.1: 循环必须让出 CPU) */
+    unsigned hb = 0;
     for (;;) {
+        hb++;  /* 轮次计数 (心跳探针已移除) */
         /* socket 服务: 非阻塞收主端点的请求 */
         {
             unsigned long long len_out = 0;
@@ -537,6 +550,9 @@ void netstack_main(void)
                     | ((unsigned int)c->msg[1] << 8)
                     | ((unsigned int)c->msg[2] << 16)
                     | ((unsigned int)c->msg[3] << 24);
+                /* 事件轨迹: 'S'(SOCKET 请求) 'C'(CONNECT 请求) */
+                if (op == 1) ns_trace('S');
+                else if (op == 2) ns_trace('C');
                 unsigned int tag = (unsigned int)c->msg[4]
                     | ((unsigned int)c->msg[5] << 8)
                     | ((unsigned int)c->msg[6] << 16)
@@ -576,6 +592,7 @@ void netstack_main(void)
                 unsigned int resp_cap = 0;  /* 应答随行的能力 (规范 N6): SOCKET 回套接字端点 */
 
                 if (op == NS_OP_SOCKET) {
+                    sys_call(SYS_WRITE, 21, (long long)(unsigned long long)"SSS\n", 4, 0);
                     /* 创建套接字 (规范 §5.3): flags 位0 = TCP */
                     int i;
                     for (i = 0; i < NS_SOCK_MAX; i++) {
@@ -642,6 +659,7 @@ void netstack_main(void)
                     }
                     if (i == NS_SOCK_MAX) status = -12; /* ENOMEM */
                 } else if (op == NS_OP_CONNECT) {
+                    sys_call(SYS_WRITE, 21, (long long)(unsigned long long)"CCC\n", 4, 0);
                     /* TCP 连接 (规范 §5.3) */
                     int i;
                     for (i = 0; i < NS_SOCK_MAX; i++) {
@@ -655,9 +673,12 @@ void netstack_main(void)
                                 memcpy(c->socks[i].pcb.remote_ip, ipb, 4);
                             }
                             c->socks[i].pcb.remote_port = port;
-                            /* [fix] 本地端口必须非零 (sport=0 的 SYN 非法),
-                             * 按 socket 槽位分配临时端口 */
-                            c->socks[i].pcb.local_port = (uint16_t)(40100u + (unsigned)i);
+                            /* [fix] 本地端口必须非零 (sport=0 的 SYN 非法)。
+                             * 按递增计数器分配临时端口: 槽位复用后 40100+i
+                             * 会与 slirp 中未消亡的旧连接同元组, 新 SYN 被
+                             * 裸 ACK (无 SYN-ACK), 连接永远建不起来。 */
+                            c->socks[i].pcb.local_port =
+                                (uint16_t)(40100u + (c->next_port++ & 0xFFu));
                             status = net_tcp_connect(&c->socks[i].pcb, plat_now(c));
                             break;
                         }
@@ -710,6 +731,9 @@ void netstack_main(void)
                 resp[15] = (unsigned char)((value >> 24) & 0xFF);
                 /* [debug] 魔数: 证明应答来自 netstack */
                 resp[20] = 'N'; resp[21] = 'S'; resp[22] = 'T';
+                /* [debug] 应答标记: 轨迹记 's'(SOCKET) 'c'(CONNECT) */
+                if (op == NS_OP_SOCKET) ns_trace('s');
+                else if (op == NS_OP_CONNECT) ns_trace('c');
 
                 sys_call(SYS_IPC_SEND, (long long)c->main_ep,
                          (long long)(unsigned long long)resp, 48,

@@ -17,6 +17,9 @@
 #define SYS_CAP_GET    27
 #define SYS_EXIT       60
 
+/* vmo.asm: 10 = getaddr(槽号) → 64 位恒等基址 */
+#define SYS_VMO_GETADDR 10
+
 #define VF_LOG_FD     17   /* fd17 -> 行34 (专用行) */
 
 /* SHA-256 常量 (规范 §3: 校验哈希) */
@@ -149,10 +152,8 @@ static int ep_send(unsigned int ep, const unsigned char *buf, unsigned int len) 
 
 void vf_main(void) {
     unsigned char *heap;
-    unsigned char msg[512];
+    unsigned char msg[64];
     unsigned long long len_out;
-    sha256_ctx ctx;
-    uint8_t digest[32];
 
     /* 堆 (规范 §10) */
     heap = (unsigned char *)sys_call(SYS_BRK, (long long)4096, 0, 0, 0);
@@ -160,9 +161,9 @@ void vf_main(void) {
         sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO HEAP\n", 12, 0);
         goto out;
     }
+    unsigned char *data = heap;            /* 归档净荷 (从 VMO 读出) */
 
-    /* 等下载进程的数据 (规范 §3: 验证进程只持有收发端点) */
-    /* v1 简化: 直接收固定端点 (role 12 由内核发放) */
+    /* 收下载进程的控制消息 (规范 §3: 数据经 VMO, 控制经 IPC) */
     {
         long long r = sys_call(SYS_CAP_GET, (long long)12, 0, 0, 0);
         if (r <= 0 || r == (long long)-1) {
@@ -171,26 +172,56 @@ void vf_main(void) {
         }
         unsigned int dl_ep = (unsigned int)(unsigned long long)r;
 
-        /* 收数据 */
-        sha256_init(&ctx);
-        int rounds = 0;
-        int got_data = 0;
-        while (rounds < 200) {
+        /* 等 'PKGC' op=1 (DATA): slot@8 len@12 sha32@16 */
+        int ok = 0;
+        unsigned int slot = 0, dlen = 0;
+        unsigned char want[32];
+        for (int rounds = 0; rounds < 30000 && !ok; rounds++) {
             len_out = 0;
-            int rr = ep_recv(dl_ep, msg, &len_out);
-            if (rr == 0 && len_out > 0) {
-                sha256_update(&ctx, msg, (uint32_t)len_out);
-                got_data = 1;
-                rounds = 0;
-            } else {
-                sys_call(SYS_SLEEP, 10, 0, 0, 0);
-                rounds++;
+            if (ep_recv(dl_ep, msg, &len_out) == 0 && len_out >= 48
+                && msg[0] == 'P' && msg[1] == 'K' && msg[2] == 'G' && msg[3] == 'C'
+                && msg[4] == 1) {
+                slot = (unsigned int)msg[8] | ((unsigned int)msg[9] << 8)
+                     | ((unsigned int)msg[10] << 16) | ((unsigned int)msg[11] << 24);
+                dlen = (unsigned int)msg[12] | ((unsigned int)msg[13] << 8)
+                     | ((unsigned int)msg[14] << 16) | ((unsigned int)msg[15] << 24);
+                for (int i = 0; i < 32; i++) want[i] = msg[16 + i];
+                ok = 1;
+                break;
             }
+            sys_call(SYS_SLEEP, 0, 10, 0, 0);
         }
-        sha256_final(&ctx, digest);
+        if (!ok) {
+            sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO DATA\n", 12, 0);
+            goto out;
+        }
 
-        if (got_data) {
-            /* 报告哈希 (前 8 字节十六进制) */
+        /* 从 VMO 读归档 (vmo.asm: 10 = getaddr(slot) → 64 位基址) */
+        if (slot >= 8 || dlen == 0 || dlen > 8192) {
+            sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF BAD MSG\n", 11, 0);
+            goto out;
+        }
+        {
+            long long gr = sys_call(SYS_VMO_GETADDR, (long long)slot, 0, 0, 0);
+            if (gr == -1 || gr == 0) {
+                sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO VMO\n", 10, 0);
+                goto out;
+            }
+            unsigned char *vb = (unsigned char *)(unsigned long long)gr;
+            for (unsigned int i = 0; i < dlen; i++) data[i] = vb[i];
+        }
+
+        /* SHA-256 并与清单哈希比对 (规范 §3/§8: 任一校验失败必须中止) */
+        sha256_ctx ctx;
+        unsigned char digest[32];
+        sha256_init(&ctx);
+        sha256_update(&ctx, data, dlen);
+        sha256_final(&ctx, digest);
+        int match = 1;
+        for (int i = 0; i < 32; i++) if (digest[i] != want[i]) { match = 0; break; }
+
+        /* 报告哈希 (前 8 字节十六进制) */
+        {
             char hex[17];
             for (int i = 0; i < 8; i++) {
                 hex[i*2] = "0123456789abcdef"[digest[i] >> 4];
@@ -199,9 +230,47 @@ void vf_main(void) {
             hex[16] = 0;
             sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF HASH ", 8, 0);
             sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)hex, 16, 0);
-            sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"\n", 1, 0);
-        } else {
-            sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO DATA\n", 12, 0);
+            sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)(match ? " OK\n" : " BAD\n"), match ? 4 : 5, 0);
+        }
+        if (!match) goto out;   /* 校验失败: 中止, 不交解包 */
+
+        /* 转交解包进程: 自建 VMO + 'PKGC' op=2 (VERIFIED) */
+        {
+            long long vr = sys_call(9, 1, 0, 0, 0);   /* SYS_VMO_CREATE */
+            if (vr == 0 || vr == -1) {
+                sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO HANDOFF\n", 14, 0);
+                goto out;
+            }
+            unsigned char *hv = (unsigned char *)(unsigned long long)vr;
+            for (unsigned int i = 0; i < dlen; i++) hv[i] = data[i];
+            unsigned slot2 = 0;
+            for (int s = 0; s < 8; s++) {
+                long long gr2 = sys_call(SYS_VMO_GETADDR, (long long)s, 0, 0, 0);
+                if (gr2 != -1 && gr2 != 0 && (unsigned char *)(unsigned long long)gr2 == hv) {
+                    slot2 = (unsigned)s;
+                    break;
+                }
+            }
+            long long ur = sys_call(SYS_CAP_GET, (long long)13, 0, 0, 0);
+            if (ur <= 0 || ur == -1) {
+                sys_call(SYS_WRITE, VF_LOG_FD, (long long)(unsigned long long)"VF NO UP EP\n", 12, 0);
+                goto out;
+            }
+            unsigned int up_ep = (unsigned int)(unsigned long long)ur;
+            memset(msg, 0, 48);
+            msg[0] = 'P'; msg[1] = 'K'; msg[2] = 'G'; msg[3] = 'C';
+            msg[4] = 2;                              /* op=VERIFIED */
+            msg[8] = (unsigned char)(slot2 & 0xFF);
+            msg[9] = (unsigned char)((slot2 >> 8) & 0xFF);
+            msg[10] = (unsigned char)((slot2 >> 16) & 0xFF);
+            msg[11] = (unsigned char)((slot2 >> 24) & 0xFF);
+            msg[12] = (unsigned char)(dlen & 0xFF);
+            msg[13] = (unsigned char)((dlen >> 8) & 0xFF);
+            msg[14] = (unsigned char)((dlen >> 16) & 0xFF);
+            msg[15] = (unsigned char)((dlen >> 24) & 0xFF);
+            for (int i = 0; i < 32; i++) msg[16 + i] = want[i];
+            sys_call(SYS_IPC_SEND, (long long)up_ep,
+                     (long long)(unsigned long long)msg, 48, 0);
         }
     }
 

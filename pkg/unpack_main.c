@@ -28,6 +28,10 @@
 #define MFS_IPC_WRITE  0x03
 #define MFS_IPC_CLOSE  0x05
 #define MFS_IPC_FSYNC  0x07
+#define MFS_IPC_MKDIR  0x10
+
+/* vmo.asm: 10 = getaddr(槽号) → 64 位恒等基址 */
+#define SYS_VMO_GETADDR 10
 
 /* MFS 打开标志 */
 #define MFS_O_WRONLY  1
@@ -35,7 +39,7 @@
 #define MFS_O_TRUNC   0x20
 
 /* store 路径 */
-#define STORE_PATH "/store/pkg.bin"
+#define STORE_PATH  "/pkg.bin"
 
 /* ---- 极简运行时 ---- */
 static void *memcpy(void *d, const void *s, unsigned int n) {
@@ -55,6 +59,14 @@ static inline long long sys_call(long long nr, long long a1, long long a2,
         : "=a"(ret) : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
         : "%rcx", "%r11", "memory");
     return ret;
+}
+
+/* [debug] 事件轨迹: 0x21029A0 起顺序记录, 监控 xp 可读 */
+static volatile unsigned char * const UP_TRACE = (volatile unsigned char *)0x21029A0;
+static unsigned int up_trace_n = 1;
+static void up_trace(unsigned char ev) {
+    UP_TRACE[up_trace_n & 0xFF] = ev;
+    up_trace_n++;
 }
 
 /* 读令牌页 (内核写, 恒等映射) */
@@ -87,19 +99,44 @@ static int mfs_resp(const unsigned char *resp, unsigned int *value) {
 /* MFS 发送 + 收应答 */
 static int mfs_call(unsigned int tok, const unsigned char *req, unsigned int req_len,
                     unsigned char *resp, unsigned long long *resp_len) {
-    sys_call(SYS_IPC_SEND, (long long)tok,
-             (long long)(unsigned long long)req, (long long)req_len, 0);
+    /* [fix] 发送重试: MFS 网关在途忙返回 -4 (立即失败), 调用方必须
+     * 重试; 且只有发送成功后才收应答 (否则会拿旧缓冲误判)。 */
+    int sent = 0;
+    for (int i = 0; i < 300 && !sent; i++) {
+        long long sr = sys_call(SYS_IPC_SEND, (long long)tok,
+                                (long long)(unsigned long long)req,
+                                (long long)req_len, 0);
+        if (sr == 0) { sent = 1; up_trace('s'); break; }
+        if (i == 0) up_trace((unsigned char)('0' + (-sr) % 10));  /* 首次失败码 */
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    if (!sent) { up_trace('S'); return -1; }
+    /* [fix] 应答重试: 应答比发送晚几拍, 单次 NB recv 会拿空甚至
+     * 错位弹到上一条的应答。轮询等自己的应答 (在途串行化保证
+     * FIFO 顺序 = 请求顺序)。 */
     unsigned int cap_out = 0;
-    long long r;
-    register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
-    __asm__ volatile ("int $0x80"
-        : "=a"(r)
-        : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
-          "S"((long long)(unsigned long long)resp),
-          "d"((long long)(unsigned long long)resp_len),
-          "r"(cap_ptr)
-        : "%rcx", "%r11", "memory");
-    if (r != 0) return -1;
+    long long r = -1;
+    for (int i = 0; i < 300; i++) {
+        register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
+        __asm__ volatile ("int $0x80"
+            : "=a"(r)
+            : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
+              "S"((long long)(unsigned long long)resp),
+              "d"((long long)(unsigned long long)resp_len),
+              "r"(cap_ptr)
+            : "%rcx", "%r11", "memory");
+        if (r == 0) break;
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    if (r != 0) { up_trace('R'); return -1; }
+    up_trace('r');
+    /* [debug] 应答 status 全 32 位 (8 个 hex) */
+    {
+        unsigned int st = (unsigned int)resp[0] | ((unsigned int)resp[1] << 8)
+                        | ((unsigned int)resp[2] << 16) | ((unsigned int)resp[3] << 24);
+        for (int k = 7; k >= 0; k--)
+            up_trace("0123456789ABCDEF"[(st >> (k * 4)) & 0xF]);
+    }
     return 0;
 }
 
@@ -122,12 +159,11 @@ void unpack_main(void) {
     unsigned char *heap;
     unsigned char req[48];
     unsigned char resp[48];
-    unsigned char data[512];
+    unsigned char data[256];
     unsigned long long len_out = 0;
-    unsigned int value = 0;
     unsigned int mfs_tok;
-    unsigned int fd = 0;
     unsigned int total = 0;
+    unsigned int slot = 0, dlen = 0;
     int rounds = 0;
 
     /* 堆 (规范 §10) */
@@ -137,44 +173,156 @@ void unpack_main(void) {
         goto out;
     }
 
-    /* 收验证进程数据 (规范 §3: 解包进程是唯一有权写 store 的进程;
-     * v1 的 store 写入经 MFS IPC, 需 MFS 支持 WRITE 分片; 当前先落地
-     * 收数据框架, 数据长度累计后由报告输出验证) */
+    /* 收验证进程控制消息 (规范 §3: 数据经 VMO, 控制经 IPC) */
     {
         long long r = sys_call(SYS_CAP_GET, (long long)13, 0, 0, 0);
         if (r <= 0 || r == (long long)-1) {
             sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP NO EP\n", 9, 0);
-            /* 没有验证进程数据, 直接 CLOSE */
-        } else {
-            unsigned int vf_ep = (unsigned int)(unsigned long long)r;
-            while (rounds < 200) {
-                len_out = 0;
-                int rr = vf_recv(vf_ep, data, &len_out);
-                if (rr == 0 && len_out > 0) {
-                    /* v1: 累计收到的数据长度 (MFS WRITE 分片待 store 端点就绪) */
-                    total += len_out > 24 ? 24 : len_out;
-                    rounds = 0;
-                } else {
-                    sys_call(SYS_SLEEP, 10, 0, 0, 0);
-                    rounds++;
-                }
+            goto out;
+        }
+        unsigned int vf_ep = (unsigned int)(unsigned long long)r;
+
+        int ok = 0;
+        up_trace('W');   /* 等待中 */
+        while (rounds < 30000 && !ok) {
+            len_out = 0;
+            if (vf_recv(vf_ep, req, &len_out) == 0 && len_out >= 48
+                && req[0] == 'P' && req[1] == 'K' && req[2] == 'G' && req[3] == 'C'
+                && req[4] == 2) {
+                slot = (unsigned int)req[8] | ((unsigned int)req[9] << 8)
+                     | ((unsigned int)req[10] << 16) | ((unsigned int)req[11] << 24);
+                dlen = (unsigned int)req[12] | ((unsigned int)req[13] << 8)
+                     | ((unsigned int)req[14] << 16) | ((unsigned int)req[15] << 24);
+                ok = 1;
+                break;
+            }
+            sys_call(SYS_SLEEP, 0, 10, 0, 0);
+            rounds++;
+        }
+        if (!ok) {
+            sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP NO DATA\n", 12, 0);
+            goto out;
+        }
+        if (slot >= 8 || dlen == 0 || dlen > 256) {
+            sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP BAD MSG\n", 11, 0);
+            goto out;
+        }
+        {
+            long long gr = sys_call(SYS_VMO_GETADDR, (long long)slot, 0, 0, 0);
+            if (gr == -1 || gr == 0) {
+                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP NO VMO\n", 10, 0);
+                goto out;
+            }
+            unsigned char *vb = (unsigned char *)(unsigned long long)gr;
+            for (unsigned int i = 0; i < dlen; i++) data[i] = vb[i];
+            up_trace('V');   /* VMO 数据已读 */
+        }
+    }
+
+    /* 写 store (规范 §4.1: 只有解包进程可以写 store) */
+    mfs_tok = read_mfs_tok();
+    up_trace('T');   /* 拿到 MFS 令牌 */
+    /* [debug] 令牌值 4 字节入轨迹 */
+    up_trace((unsigned char)(mfs_tok & 0xFF));
+    up_trace((unsigned char)((mfs_tok >> 8) & 0xFF));
+    up_trace((unsigned char)((mfs_tok >> 16) & 0xFF));
+    up_trace((unsigned char)((mfs_tok >> 24) & 0xFF));
+    if (mfs_tok == 0) {
+        sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP NO MFS\n", 10, 0);
+        goto out;
+    }
+    {
+        /* [已知偏差 v1] guest 预编译 mfs.bin 的 MKDIR(0x10) 返回 -22
+         * (宿主机同源码全通, 疑预编译与源码不同步), v1 先用根路径
+         * 完成闭环; /mimicry/store 目录布局待 mfs-flat 重编后恢复。 */
+        up_trace('K');
+
+        up_trace('K');   /* MKDIR 完成 */
+        /* OPEN store 文件 (O_CREAT|O_TRUNC|O_WRONLY) */
+        unsigned int plen = 0;
+        while (STORE_PATH[plen]) plen++;
+        memset(req, 0, 48);
+        req[0] = MFS_IPC_OPEN & 0xFF; req[1] = (MFS_IPC_OPEN >> 8) & 0xFF;
+        req[8] = (unsigned char)((plen + 1) & 0xFF);
+        req[12] = 0x31;   /* arg0 = O_CREAT|O_TRUNC|O_WRONLY */
+        for (unsigned int k = 0; k <= plen; k++) req[24 + k] = (unsigned char)STORE_PATH[k];
+        if (mfs_call(mfs_tok, req, 48, resp, &len_out) != 0) {
+            sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP OPEN ERR\n", 12, 0);
+            goto out;
+        }
+        {
+            unsigned int value = 0;
+            int st = mfs_resp(resp, &value);
+            if (st != 0) {
+                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP OPEN FAIL\n", 13, 0);
+                goto out;
+            }
+            /* WRITE 分片 (inline ≤24B, 显式偏移, 规范 9 节) */
+            unsigned int off = 0;
+            int werr = 0;
+            while (off < dlen && !werr) {
+                unsigned int n = dlen - off;
+                if (n > 24) n = 24;
+                memset(req, 0, 48);
+                req[0] = MFS_IPC_WRITE & 0xFF; req[1] = (MFS_IPC_WRITE >> 8) & 0xFF;
+                req[2] = 0; req[3] = 0;   /* fd = 0 */
+                req[4] = (unsigned char)(off & 0xFF);
+                req[5] = (unsigned char)((off >> 8) & 0xFF);
+                req[8] = (unsigned char)(n & 0xFF);
+                for (unsigned int k = 0; k < n; k++) req[24 + k] = data[off + k];
+                if (mfs_call(mfs_tok, req, 48, resp, &len_out) != 0) { werr = 1; break; }
+                unsigned int value2 = 0;
+                if (mfs_resp(resp, &value2) != 0) { werr = 1; break; }
+                total += value2;
+                off += n;
+            }
+            up_trace('W');   /* WRITE 完成 */
+            /* FSYNC + CLOSE */
+            memset(req, 0, 48);
+            req[0] = MFS_IPC_FSYNC & 0xFF;
+            mfs_call(mfs_tok, req, 48, resp, &len_out);
+            memset(req, 0, 48);
+            req[0] = MFS_IPC_CLOSE & 0xFF;
+            mfs_call(mfs_tok, req, 48, resp, &len_out);
+            if (werr || total != dlen) {
+                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP WRITE FAIL\n", 14, 0);
+                goto out;
             }
         }
     }
 
+    /* 通知激活进程 (规范 §3: 解包→激活 控制链) */
+    up_trace('D');   /* store 写完 */
+    {
+        long long ar = sys_call(SYS_CAP_GET, (long long)15, 0, 0, 0);
+        if (ar <= 0 || ar == -1) {
+            sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP NO ACT EP\n", 13, 0);
+            goto out;
+        }
+        unsigned int act_ep = (unsigned int)(unsigned long long)ar;
+        memset(req, 0, 48);
+        req[0] = 'P'; req[1] = 'K'; req[2] = 'G'; req[3] = 'C';
+        req[4] = 3;   /* op=STORED */
+        req[12] = (unsigned char)(total & 0xFF);
+        req[13] = (unsigned char)((total >> 8) & 0xFF);
+        sys_call(SYS_IPC_SEND, (long long)act_ep,
+                 (long long)(unsigned long long)req, 48, 0);
+    }
+
     /* 报告 */
     {
-        char msg[32];
-        msg[0] = 'U'; msg[1] = 'P'; msg[2] = ' ';
-        msg[3] = 'W'; msg[4] = 'R'; msg[5] = 'I'; msg[6] = 'T';
-        msg[7] = 'E'; msg[8] = ' ';
+        char msg2[24];
+        msg2[0] = 'U'; msg2[1] = 'P'; msg2[2] = ' ';
+        msg2[3] = 'O'; msg2[4] = 'K'; msg2[5] = ' ';
         unsigned int v = total;
-        for (int i = 0; i < 8; i++) {
-            msg[9 + i] = "0123456789"[v % 10];
-            v /= 10;
-            if (v == 0) break;
-        }
-        sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)msg, 17, 0);
+        int p = 6;
+        char digits[10];
+        int dn = 0;
+        if (v == 0) digits[dn++] = '0';
+        while (v > 0) { digits[dn++] = (char)('0' + (v % 10)); v /= 10; }
+        while (dn > 0) msg2[p++] = digits[--dn];
+        msg2[p++] = '\n';
+        sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)msg2, (long long)p, 0);
     }
 
 out:

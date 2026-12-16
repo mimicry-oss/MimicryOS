@@ -26,6 +26,7 @@
 /* socket 操作 (规范 §5.3) */
 #define NS_OP_SOCKET  1
 #define NS_OP_CONNECT 2
+#define NS_OP_CLOSE   4
 #define NS_OP_DATA    6
 #define NS_OP_TXAVAIL 7    /* 规范 §5.4 通知: TX 环有数据 (app→栈) */
 #define NS_OP_RXAVAIL 8    /* 规范 §5.4 通知: RX 环有数据 (栈→app) */
@@ -108,6 +109,20 @@ static int sock_send(unsigned int ep, const unsigned char *buf, unsigned int len
     return (int)r;
 }
 
+/* 控制面发送 (内核 NS 网关: 同一时刻只允许一条在途请求, 忙时返回 -1
+ * 让调用方重试 — 规范 N10)。有限次重试后放弃。 */
+static int ctl_send_retry(unsigned int ep, const unsigned char *buf,
+                          unsigned int len) {
+    for (int i = 0; i < 300; i++) {
+        int r = sock_send(ep, buf, len);
+        if (r == 0) {
+            return 0;
+        }
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    return -1;
+}
+
 /* 构造 48B 控制面请求 */
 static void build_req(unsigned char *req, unsigned int op, unsigned int tag,
                       unsigned int arg0, unsigned int arg1,
@@ -134,15 +149,38 @@ static void build_req(unsigned char *req, unsigned int op, unsigned int tag,
 static int recv_ns_resp(unsigned int ep, unsigned char *buf,
                         unsigned int want_op, unsigned long long *len_out,
                         unsigned int *cap_out) {
+    int ndisc = 0;
+    unsigned char last_op = 0, m0 = 0, m1 = 0, m2 = 0;
     for (int tries = 0; tries < 300; tries++) {
+        /* [debug] 每 50 轮打心跳到 fd11/行28 */
+        if ((tries % 50) == 49)
+            sys_call(SYS_WRITE, 11, (long long)(unsigned long long)"*\n", 2, 0);
         *len_out = 0;
         if (sock_recv_cap(ep, buf, len_out, cap_out) == 0) {
             int ok_magic = (buf[20] == 'N' && buf[21] == 'S' && buf[22] == 'T');
             int ok_op = ((unsigned int)buf[0] == (want_op & 0xFFu));
             if (ok_magic && ok_op) return 0;
-            /* 外来消息: 丢弃, 继续收 */
+            /* 外来消息: 丢弃, 继续收 (记录最后一条, 供失败诊断) */
+            ndisc++; last_op = buf[0]; m0 = buf[20]; m1 = buf[21]; m2 = buf[22];
         }
-        sys_call(SYS_SLEEP, 1, 0, 0, 0);
+        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+    }
+    /* [debug] 失败时报告 (全十六进制): DH <ndisc3> <op> <m0><m1><m2> */
+    {
+        const char *hx = "0123456789ABCDEF";
+        char d[20];
+        d[0] = 'D'; d[1] = 'H'; d[2] = ' ';
+        d[3] = hx[(ndisc / 100) % 10];
+        d[4] = hx[(ndisc / 10) % 10];
+        d[5] = hx[ndisc % 10];
+        d[6] = ' ';
+        d[7] = hx[(last_op >> 4) & 0xF]; d[8] = hx[last_op & 0xF];
+        d[9] = ' ';
+        d[10] = hx[(m0 >> 4) & 0xF]; d[11] = hx[m0 & 0xF];
+        d[12] = hx[(m1 >> 4) & 0xF]; d[13] = hx[m1 & 0xF];
+        d[14] = hx[(m2 >> 4) & 0xF]; d[15] = hx[m2 & 0xF];
+        d[16] = '\n';
+        sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)d, 17, 0);
     }
     return -1;
 }
@@ -193,22 +231,151 @@ static void ns_tx_put(unsigned char *base, const unsigned char *src, unsigned n)
     ns_wr32(base, NS_RING_SND_W, w + n);
 }
 
-/* 从接收环取走全部可读字节, 返回字节数 (v1 只计数) */
-static unsigned ns_rx_drain(unsigned char *base) {
+/* 从接收环取走全部可读字节追加到 dst+*off, 返回本次字节数 (规范 §5.4) */
+static unsigned ns_rx_drain(unsigned char *base, unsigned char *dst,
+                            unsigned cap, unsigned *off) {
     unsigned w = ns_rd32(base, NS_RING_RCV_W);
     unsigned r = ns_rd32(base, NS_RING_RCV_R);
     if (w < r || w - r > (unsigned)NS_RING_HALF) return 0;  /* 位置非法 */
-    ns_wr32(base, NS_RING_RCV_R, w);
-    return w - r;
+    {
+        unsigned n = w - r;
+        unsigned idx = r % (unsigned)NS_RING_HALF;
+        unsigned tail = (unsigned)NS_RING_HALF - idx;
+        unsigned room = cap - *off;
+        if (n > room) n = room;
+        if (n <= tail) {
+            memcpy(dst + *off, base + NS_RING_RX_OFF + idx, n);
+        } else {
+            memcpy(dst + *off, base + NS_RING_RX_OFF + idx, tail);
+            memcpy(dst + *off + tail, base + NS_RING_RX_OFF, n - tail);
+        }
+        *off += n;
+        ns_wr32(base, NS_RING_RCV_R, r + (w - r));  /* 全部取走 */
+        return n;
+    }
+}
+
+/* 在响应缓冲里找头部分隔 \r\n\r\n, 返回响应体偏移 (无则 0) */
+static unsigned http_body_off(const unsigned char *resp, unsigned len) {
+    unsigned i;
+    for (i = 0; i + 3 < len; i++) {
+        if (resp[i] == 0x0D && resp[i + 1] == 0x0A
+            && resp[i + 2] == 0x0D && resp[i + 3] == 0x0A)
+            return i + 4;
+    }
+    return 0;
+}
+
+/* http_fetch: 完整一次 HTTP GET (规范 §5.3/§5.4):
+ * SOCKET → 定位 'NSR1' 环 → CONNECT → 写发送环+门铃 → 收响应 → CLOSE。
+ * 响应整体写入 resp (≤resp_cap), 返回响应总字节数; 失败返回 -1。
+ * skip_vmo 非空时扫描跳过该环 (前一次 GET 的旧环)。 */
+static int http_fetch(unsigned int ns_main, const char *path,
+                      unsigned char *resp, unsigned resp_cap,
+                      unsigned char *skip_vmo, unsigned char **used_vmo) {
+    unsigned char msg[48];
+    unsigned char req[48];
+    unsigned long long len_out;
+    unsigned int status, value;
+    unsigned int sock_ep, data_ep;
+    unsigned char *vmo = (unsigned char *)0;
+
+    /* SOCKET (TCP) */
+    build_req(req, NS_OP_SOCKET, 1, 0, 0, NULL, 0, 0);
+    if (ctl_send_retry(ns_main, req, 48) != 0) return -18;
+    {
+        unsigned int sock_cap = 0;
+        if (recv_ns_resp(ns_main, msg, NS_OP_SOCKET, &len_out, &sock_cap) != 0)
+            return -11;
+        (void)parse_resp(msg, &status, &value);
+        if (status != 0 || sock_cap == 0 || value == 0) return -12;
+        sock_ep = value;
+        data_ep = sock_cap;
+    }
+
+    /* 扫描 VMO 槽定位 'NSR1' 环 (跳过旧环) */
+    {
+        int s;
+        for (s = 0; s < 8; s++) {
+            long long gr = sys_call(SYS_VMO_GETADDR, (long long)s, 0, 0, 0);
+            if (gr == -1 || gr == 0) continue;
+            {
+                unsigned char *vb = (unsigned char *)(unsigned long long)gr;
+                if (vb == skip_vmo) continue;
+                if (ns_rd32(vb, NS_RING_MAGIC) == NS_RING_MAGIC_V
+                    && ns_rd32(vb, NS_RING_RINGSZ) == (unsigned)NS_RING_HALF) {
+                    vmo = vb;
+                    if (used_vmo) *used_vmo = vb;
+                    break;
+                }
+            }
+        }
+    }
+    if (!vmo) return -13;
+
+    /* CONNECT */
+    build_req(req, NS_OP_CONNECT, 2, sock_ep, 0, HTTP_IP, HTTP_PORT, 0);
+    if (ctl_send_retry(ns_main, req, 48) != 0) return -19;
+    if (recv_ns_resp(ns_main, msg, NS_OP_CONNECT, &len_out, (unsigned int *)0) != 0)
+        return -14;
+    (void)parse_resp(msg, &status, &value);
+    if (status != 0) return -15;
+
+    /* 写 GET 请求到发送环 + 门铃 */
+    {
+        unsigned char get_req[256];
+        int n = snprintf_hello(get_req, sizeof(get_req), path);
+        unsigned w = ns_rd32(vmo, NS_RING_SND_W);
+        unsigned r = ns_rd32(vmo, NS_RING_SND_R);
+        if (w < r || (w - r) + (unsigned)n > (unsigned)NS_RING_HALF) return -16;
+        ns_tx_put(vmo, get_req, (unsigned)n);
+        memset(msg, 0, 48);
+        msg[0] = (unsigned char)(NS_OP_TXAVAIL & 0xFF);
+        msg[1] = (unsigned char)((NS_OP_TXAVAIL >> 8) & 0xFF);
+        sock_send(data_ep, msg, 48);
+    }
+
+    /* 收响应: 环为事实, 门铃为加速; 静默 10 轮且已有数据即收尾。
+     * 预算放宽到 300 轮: 单线程测试服务器上一连接的保持会把本连接
+     * 的响应拖迟十几秒。 */
+    unsigned off = 0;
+    {
+        int rounds = 0;
+        while (rounds < 300) {
+            unsigned long long blen = 0;
+            int r = sock_recv(data_ep, msg, &blen);
+            if (r == 0) {
+                unsigned bop = (unsigned)msg[0] | ((unsigned)msg[1] << 8)
+                             | ((unsigned)msg[2] << 16) | ((unsigned)msg[3] << 24);
+                if (bop == NS_OP_RXAVAIL) {
+                    if (ns_rx_drain(vmo, resp, resp_cap, &off) > 0) rounds = 0;
+                }
+                continue;
+            }
+            if (ns_rx_drain(vmo, resp, resp_cap, &off) > 0) { rounds = 0; }
+            else if (off > 0) { rounds++; }
+            else { rounds++; }
+            if (ns_rd32(vmo, NS_RING_SND_W) > ns_rd32(vmo, NS_RING_SND_R)) {
+                memset(msg, 0, 48);
+                msg[0] = (unsigned char)(NS_OP_TXAVAIL & 0xFF);
+                msg[1] = (unsigned char)((NS_OP_TXAVAIL >> 8) & 0xFF);
+                sock_send(data_ep, msg, 48);
+            }
+            sys_call(SYS_SLEEP, 0, 10, 0, 0);
+        }
+        if (off == 0) return -17;
+    }
+
+    /* CLOSE (规范 §5.3), v1 服务器每连接一请求 */
+    build_req(req, NS_OP_CLOSE, 3, sock_ep, 0, NULL, 0, 0);
+    ctl_send_retry(ns_main, req, 48);   /* 应答滞后到, 留给下次 recv 过滤 */
+
+    return (int)off;
 }
 
 void dl_main(void) {
     unsigned char *heap;
     unsigned char msg[64];      /* 收发缓冲 */
-    unsigned char req[48];       /* 控制面请求 */
-    unsigned long long len_out;
-    unsigned int status, value;
-    int op;
 
     /* 堆 (规范 §10) */
     heap = (unsigned char *)sys_call(SYS_BRK, (long long)4096, 0, 0, 0);
@@ -226,131 +393,126 @@ void dl_main(void) {
         }
         unsigned int ns_main = (unsigned int)(unsigned long long)r;
 
-        /* SOCKET (TCP) */
-        build_req(req, NS_OP_SOCKET, 1, 0, 0, NULL, 0, 0);
-        sock_send(ns_main, req, 48);
-        /* 收应答: 验证魔数+op, 丢弃外来消息。
-         * 规范 §5.3: 应答带回套接字端点能力 (IPC cap 字段) 与
-         * 共享内存对象能力 (value = VMO 槽号)。 */
+        /* ---- 两次 GET (规范 §8): 清单 → 解析 → 归档 ----
+         * [已知竞态] 内核 NS 网关在途标记与应答路由存在时序窗口
+         * (实测偶发请求被 X 拒绝/应答未达), fetch 失败整体重试。 */
+        unsigned char *resp1 = heap;            /* 清单响应 */
+        unsigned char *resp2 = heap + 512;      /* 归档响应 */
+        unsigned char *arc = heap + 1024;       /* 归档净荷副本 */
+        unsigned char *vmo1 = (unsigned char *)0;
+        unsigned char sha32[32];
+        unsigned int arc_len = 0;
+        int n1 = -1;
         {
-            unsigned int sock_cap = 0;
-            if (recv_ns_resp(ns_main, msg, NS_OP_SOCKET, &len_out, &sock_cap) != 0) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL SOCK FAIL\n", 14, 0);
+            int att;
+            for (att = 0; att < 3 && n1 <= 0; att++) {
+                if (att > 0) sys_call(SYS_SLEEP, 0, 20, 0, 0);
+                vmo1 = (unsigned char *)0;
+                n1 = http_fetch(ns_main, "/pkg/index.pkg", resp1, 512,
+                                (unsigned char *)0, &vmo1);
+            }
+        }
+        if (n1 <= 0) {
+            char eb[16];
+            unsigned v = (unsigned)(-n1);
+            int p = 0;
+            eb[p++] = 'D'; eb[p++] = 'L'; eb[p++] = ' '; eb[p++] = 'E'; eb[p++] = 'R'; eb[p++] = 'R'; eb[p++] = ' ';
+            if (v == 0) { eb[p++] = '0'; }
+            else { char dg[10]; int dn = 0; unsigned vv = v; while (vv) { dg[dn++] = (char)('0' + vv % 10); vv /= 10; } while (dn) eb[p++] = dg[--dn]; }
+            eb[p++] = '\n';
+            sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)eb, (long long)p, 0);
+            goto out;
+        }
+        {
+            /* 清单: "PKG-MANIFEST1\n"(14) ver(4) issued(8) count(2)
+             * entry: pathlen(2) path(pathlen) sha32(32) */
+            unsigned boff = http_body_off(resp1, (unsigned)n1);
+            unsigned char *m = resp1 + boff;
+            unsigned mlen = (unsigned)n1 - boff;
+            if (mlen < 78 || m[0] != 'P' || m[1] != 'K' || m[2] != 'G') {
+                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL BAD MANIFEST\n", 16, 0);
                 goto out;
             }
-            op = parse_resp(msg, &status, &value);
-            if (status != 0 || sock_cap == 0 || value == 0) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL SOCK FAIL\n", 14, 0);
+            unsigned plen = (unsigned)m[28] | ((unsigned)m[29] << 8);
+            if (plen == 0 || plen > 200 || 30 + plen + 32 > mlen) {
+                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL BAD ENTRY\n", 13, 0);
                 goto out;
             }
-            unsigned int sock_ep = value;      /* 控制面 arg0 匹配用 (服务端令牌) */
-            unsigned int data_ep = sock_cap;   /* 数据面门铃用 (grant 的端点能力) */
-
-            /* 规范 N6/§5.4: 扫描 VMO 槽定位 netstack 初始化的 'NSR1' 环。
-             * v1 单套接字; 多套接字需内核真 VMO 能力 (已知限制)。 */
-            unsigned char *vmo = (unsigned char *)0;
+            for (int i = 0; i < 32; i++) sha32[i] = m[30 + plen + i];
+            /* 第二次 GET: "/" + path (仓库根) */
+            char url[224];
+            url[0] = '/';
+            for (unsigned i = 0; i < plen; i++) url[1 + i] = (char)m[30 + i];
+            url[1 + plen] = 0;
+            int n2 = -1;
             {
-                int s;
-                for (s = 0; s < 8; s++) {
-                    long long gr = sys_call(SYS_VMO_GETADDR, (long long)s, 0, 0, 0);
-                    if (gr == -1 || gr == 0) continue;
-                    unsigned char *vb = (unsigned char *)(unsigned long long)gr;
-                    if (ns_rd32(vb, NS_RING_MAGIC) == NS_RING_MAGIC_V
-                        && ns_rd32(vb, NS_RING_RINGSZ) == (unsigned)NS_RING_HALF) {
-                        vmo = vb;
-                        break;
-                    }
+                int att;
+                for (att = 0; att < 3 && n2 <= 0; att++) {
+                    if (att > 0) sys_call(SYS_SLEEP, 0, 20, 0, 0);
+                    n2 = http_fetch(ns_main, url, resp2, 512, vmo1, &vmo1);
                 }
             }
-            if (!vmo) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL NO VMO\n", 10, 0);
+            if (n2 <= 0) {
+                char eb[16];
+                unsigned v = (unsigned)(-n2);
+                int p = 0;
+                eb[p++] = 'D'; eb[p++] = 'L'; eb[p++] = ' '; eb[p++] = 'A'; eb[p++] = 'R'; eb[p++] = 'R'; eb[p++] = ' ';
+                if (v == 0) { eb[p++] = '0'; }
+                else { char dg[10]; int dn = 0; unsigned vv = v; while (vv) { dg[dn++] = (char)('0' + vv % 10); vv /= 10; } while (dn) eb[p++] = dg[--dn]; }
+                eb[p++] = '\n';
+                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)eb, (long long)p, 0);
                 goto out;
             }
+            {
+                unsigned boff2 = http_body_off(resp2, (unsigned)n2);
+                arc_len = (unsigned)n2 - boff2;
+                for (unsigned i = 0; i < arc_len; i++) arc[i] = resp2[boff2 + i];
+            }
+        }
 
-            /* CONNECT */
-            build_req(req, NS_OP_CONNECT, 2, sock_ep, 0, HTTP_IP, HTTP_PORT, 0);
-            sock_send(ns_main, req, 48);
-            if (recv_ns_resp(ns_main, msg, NS_OP_CONNECT, &len_out, (unsigned int *)0) != 0) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL CONN FAIL\n", 14, 0);
-                goto out;
-            }
-            op = parse_resp(msg, &status, &value);
-            if (status != 0) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL CONN FAIL\n", 14, 0);
-                goto out;
-            }
-
-        /* HTTP GET 请求 (规范 §5.4 数据面: 写发送环 + TXAVAIL 门铃) */
+        /* ---- 交接验证进程 (规范 §3: 数据经 VMO, 控制经 IPC) ---- */
         {
-            unsigned char get_req[256];
-            int n = snprintf_hello(get_req, sizeof(get_req), "/pkg/index.pkg");
-            unsigned w = ns_rd32(vmo, NS_RING_SND_W);
-            unsigned r = ns_rd32(vmo, NS_RING_SND_R);
-            if (w < r || (w - r) + (unsigned)n > (unsigned)NS_RING_HALF) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL RING FULL\n", 13, 0);
+            long long vr = sys_call(9, 1, 0, 0, 0);   /* SYS_VMO_CREATE */
+            if (vr == 0 || vr == -1) {
+                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL NO HANDOFF\n", 14, 0);
                 goto out;
             }
-            ns_tx_put(vmo, get_req, (unsigned)n);
-            /* 门铃 (规范 §5.4): 环由空变非空, 通知协议栈 */
+            unsigned char *hv = (unsigned char *)(unsigned long long)vr;
+            for (unsigned i = 0; i < arc_len; i++) hv[i] = arc[i];
+            long long der = sys_call(SYS_CAP_GET, 12, 0, 0, 0);  /* dl→vf 端点 */
+            if (der <= 0 || der == -1) {
+                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL NO VF EP\n", 12, 0);
+                goto out;
+            }
+            unsigned int vf_ep = (unsigned int)(unsigned long long)der;
+            /* 定位本 VMO 槽号: getaddr 扫描匹配基址 */
+            unsigned slot = 0;
+            for (int s = 0; s < 8; s++) {
+                long long gr = sys_call(SYS_VMO_GETADDR, (long long)s, 0, 0, 0);
+                if (gr != -1 && gr != 0 && (unsigned char *)(unsigned long long)gr == hv) {
+                    slot = (unsigned)s;
+                    break;
+                }
+            }
             memset(msg, 0, 48);
-            msg[0] = (unsigned char)(NS_OP_TXAVAIL & 0xFF);
-            msg[1] = (unsigned char)((NS_OP_TXAVAIL >> 8) & 0xFF);
-            sock_send(data_ep, msg, 48);
+            msg[0] = 'P'; msg[1] = 'K'; msg[2] = 'G'; msg[3] = 'C';
+            msg[4] = 1;                              /* op=DATA */
+            msg[8] = (unsigned char)(slot & 0xFF);
+            msg[9] = (unsigned char)((slot >> 8) & 0xFF);
+            msg[10] = (unsigned char)((slot >> 16) & 0xFF);
+            msg[11] = (unsigned char)((slot >> 24) & 0xFF);
+            msg[12] = (unsigned char)(arc_len & 0xFF);
+            msg[13] = (unsigned char)((arc_len >> 8) & 0xFF);
+            msg[14] = (unsigned char)((arc_len >> 16) & 0xFF);
+            msg[15] = (unsigned char)((arc_len >> 24) & 0xFF);
+            for (int i = 0; i < 32; i++) msg[16 + i] = sha32[i];
+            sock_send(vf_ep, msg, 48);
         }
 
-        /* 收 HTTP 响应 (规范 §5.4: RX 环为事实, 门铃为加速)。
-         * 共享 FIFO 里门铃可能被任意一方收走, 故空闲轮次既查环
-         * 又重发未排空的 TX 门铃, 保证前进性。 */
-        {
-            int total = 0;
-            int rounds = 0;
-            while (rounds < 100) {
-                unsigned long long blen = 0;
-                int r = sock_recv(data_ep, msg, &blen);
-                if (r == 0) {
-                    unsigned bop = (unsigned)msg[0] | ((unsigned)msg[1] << 8)
-                                 | ((unsigned)msg[2] << 16) | ((unsigned)msg[3] << 24);
-                    if (bop == NS_OP_RXAVAIL) {
-                        int got = (int)ns_rx_drain(vmo);
-                        if (got > 0) {
-                            total += got;
-                            rounds = 0;
-                            if (total > 512) break;
-                        }
-                    }
-                    /* TXAVAIL 回声或其他消息: 忽略 */
-                    continue;
-                }
-                /* 空闲: 查环 + 重发未排空的 TX 门铃 */
-                {
-                    int got = (int)ns_rx_drain(vmo);
-                    if (got > 0) {
-                        total += got;
-                        rounds = 0;
-                        if (total > 512) break;
-                    }
-                }
-                if (ns_rd32(vmo, NS_RING_SND_W) > ns_rd32(vmo, NS_RING_SND_R)) {
-                    memset(msg, 0, 48);
-                    msg[0] = (unsigned char)(NS_OP_TXAVAIL & 0xFF);
-                    msg[1] = (unsigned char)((NS_OP_TXAVAIL >> 8) & 0xFF);
-                    sock_send(data_ep, msg, 48);
-                }
-                sys_call(SYS_SLEEP, 10, 0, 0, 0);
-                rounds++;
-            }
-            if (total > 0) {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL READY\n", 9, 0);
-            } else {
-                sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL NO DATA\n", 11, 0);
-            }
-        }
-        }
+        sys_call(SYS_WRITE, DL_LOG_FD, (long long)(unsigned long long)"DL READY\n", 9, 0);
     }
 
 out:
     sys_call(SYS_EXIT, 0, 0, 0, 0);
     for (;;) { }
 }
-
-

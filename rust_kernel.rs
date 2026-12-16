@@ -660,14 +660,24 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
     // 调用方重试, 保证应答一定投回发起人。
     let mut cid = cid0;
     unsafe {
-        if MFS_SRV_CID != usize::MAX {
-            if cid0 == MFS_CLI_CID || cid0 == MFS_U6_CID {
+        // [fix] MFS 通道号改读 C 侧静态 (Rust static mut 跨函数读写
+        // 在本内核链接布局下不可靠, 网关曾读到陈旧 MAX 导致网关整块
+        // 被跳过, 包管理器请求被无关服务误读)。
+        let mfs_srv = unsafe { mfs_srv_cid() } as usize;
+        let mfs_cli = unsafe { mfs_cli_cid() } as usize;
+        let mfs_u6 = unsafe { mfs_u6_cid() } as usize;
+        if mfs_srv != usize::MAX {
+            if cid0 == mfs_cli || cid0 == mfs_u6 {
                 if MFS_INFLIGHT != usize::MAX {
-                    return -1; // 已有在途请求, 调用方稍后重试
+                    // [fix] 返回 -4 (非 -1): -1 会被 syscall 层当作"队列满"
+                    // 登记发送等待者 (只在通道被消费时唤醒) → 调用方永久
+                    // 卡死。-4 走"立即失败"路径, 由调用方 (snap_call /
+                    // 包管理器 mfs_call) 主动重试。
+                    return -4; // 已有在途请求, 调用方稍后重试
                 }
                 MFS_INFLIGHT = cid0;
-                cid = MFS_SRV_CID;
-            } else if cid0 == MFS_SRV_CID {
+                cid = mfs_srv;
+            } else if cid0 == mfs_srv {
                 // 通道 S 的令牌只写进了 mfs.bin 的令牌页 (0x3FF008), 客户端
                 // 拿不到它 —— 所以凡是从 S 发出的消息必然是服务端应答,
                 // 无需再靠任务号判定 (任务号一旦对不上, 应答会被当成请求
@@ -686,7 +696,12 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
         if NS_SRV_CID != usize::MAX {
             if cid0 == NS_CLI_CID {
                 if NS_INFLIGHT != usize::MAX {
-                    return -1; // 已有在途请求, 调用方稍后重试
+                    unsafe { fb_putchar(4, 41, b'X', 0x00FF00) };
+                    // [fix] 必须返回 -4 而非 -1: -1 在 syscall 层被当作
+                    // "队列满" 登记发送等待者 (只在通道被消费时唤醒),
+                    // 而在途忙需要的是 *立即失败让调用方重试* —
+                    // 返回 -1 会让调用方永久卡死在无人的等待者上。
+                    return -4; // 已有在途请求, 调用方稍后重试
                 }
                 NS_INFLIGHT = cid0;
                 cid = NS_SRV_CID;
@@ -715,6 +730,19 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
     }
     match ch.send(&m) {
         Ok(()) => {
+            // [debug] NS 网关: 路由后打印 srv 通道 pending 数 (行41 右侧)
+            let is_srv = unsafe { cid == NS_SRV_CID };
+            if is_srv {
+                let pend = ch.pending();
+                unsafe {
+                    fb_putchar(8, 41, b'0' + (pend / 10) as u8, 0x00FF00);
+                    fb_putchar(9, 41, b'0' + (pend % 10) as u8, 0x00FF00);
+                    let c10 = (cid / 10) % 10;
+                    let c1 = cid % 10;
+                    fb_putchar(11, 41, b'0' + c10 as u8, 0x00FFFF);
+                    fb_putchar(12, 41, b'0' + c1 as u8, 0x00FFFF);
+                }
+            }
             unsafe { chan_wake(cid) };
             0
         }
@@ -1124,6 +1152,8 @@ extern "C" {
     fn dl_ep() -> u32;
     fn dl_ep_set(c: u32);
     fn unpack_ep() -> u32;
+    fn act_ep() -> u32;
+    fn act_ep_set(c: u32);
     fn unpack_ep_set(c: u32);
     fn init_spawn_cap() -> u32;
     fn init_spawn_cap_set(c: u32);
@@ -1137,6 +1167,12 @@ extern "C" {
     fn init_task_cap_set(c: u32);
     fn mfs_ep_srv() -> u32;
     fn mfs_ep_srv_set(c: u32);
+    fn mfs_cli_cid() -> u32;
+    fn mfs_cli_cid_set(c: u32);
+    fn mfs_srv_cid() -> u32;
+    fn mfs_srv_cid_set(c: u32);
+    fn mfs_u6_cid() -> u32;
+    fn mfs_u6_cid_set(c: u32);
     fn mfs_ep_cli() -> u32;
     fn mfs_ep_cli_set(c: u32);
     fn hw_range_add(base: u16, mask: u16) -> u32;
@@ -2004,6 +2040,16 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 }
             };
             let r = unsafe { ipc_recv_syscall(cid, f.rsi as *mut u8, f.rdx, f.r8) };
+            if r == 0 && cid == 5 {
+                // [debug] 通道5 收到消息计数 (行42, 2 位十六进制)
+                unsafe {
+                    static mut C5N: u32 = 0;
+                    C5N = (C5N + 1) % 1000;
+                    fb_putchar(0, 42, b'0' + (C5N / 100) as u8, 0x00FFFF);
+                    fb_putchar(1, 42, b'0' + ((C5N / 10) % 10) as u8, 0x00FFFF);
+                    fb_putchar(2, 42, b'0' + (C5N % 10) as u8, 0x00FFFF);
+                }
+            }
             f.rax = if r == 0 { 0 } else { u64::MAX };
             return 0;
         }
@@ -2203,6 +2249,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 14 => ns_srv_ep(),          // netstack 取服务端通道端点
                 12 => dl_ep(),        // 验证进程取下载进程端点
                 13 => unpack_ep(),   // 验证/解包进程端点 (收发数据) (同一通道另一端)
+                15 => act_ep(),       // 激活进程取解包进程端点 (规范 §3 四进程链)
                 7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
@@ -2531,6 +2578,8 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         }
         dl_ep_set(rust_ep_create(0));
         unpack_ep_set(rust_ep_create(0));
+        // 激活进程端点 (规范 §3: 解包→激活 控制链, act_ep 由 unpack 发 act 收)
+        act_ep_set(rust_ep_create(0));
         // 驱动服务专用堆: 从 0x3000000 起 (与用户通用堆分开, 便于回收)
         let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
         *nb = 0x0300_0000;
@@ -2593,9 +2642,10 @@ pub extern "C" fn rust_tasks_init() -> i32 {
                     mfs_ep_srv_set(e);
                     mfs_ep_cli_set(e2);
                     MFS_U6_TOK = e3;
-                    MFS_SRV_CID = scid;
-                    MFS_CLI_CID = ccid;
-                    MFS_U6_CID = u6cid;
+                    // [fix] 通道号写 C 侧 (跨函数读取可靠)
+                    mfs_srv_cid_set(scid as u32);
+                    mfs_cli_cid_set(ccid as u32);
+                    mfs_u6_cid_set(u6cid as u32);
                 }
             }
         }
@@ -2616,9 +2666,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         spawn_dl_app(); // 包管理器下载进程 (规范 §3: 只取数据, 不写 store)
         spawn_vf_app(); // 包管理器验证进程 (规范 §3: 只校验哈希)
         spawn_unpack_app(); // 包管理器解包进程 (规范 §3: 唯一写 store)
-        // 激活进程 (规范 §4.2) 不随启动自启: 它在包安装流程中按需触发,
-        // 开机自启会占用 MFS 网关的在途标记, 干扰快照等命令。
-        // spawn_act_app();
+        spawn_act_app(); // 激活进程 (规范 §4.2/§3): 等解包完成触发, 不占 MFS 在途
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);

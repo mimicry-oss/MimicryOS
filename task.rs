@@ -28,7 +28,11 @@ pub struct Sleeper {
     pub used: bool,
 }
 
-pub const NSLEEP: usize = 8;
+// [fix] 8 → TASK_SLOTS: 系统并发睡眠者 (init/mfs/netdrv/netstack/四进程
+// 链/shell/内核线程) 超过 8 个时 sleep_push 失败 → SYS_SLEEP 不阻塞 →
+// 忙转, 所有轮询预算瞬间耗尽 (vf/unpack 秒打 NO DATA 即此因)。
+// 上限 = TASK_SLOTS: 睡眠项按任务号索引, 超过任务表容量的项永不唤醒。
+pub const NSLEEP: usize = TASK_SLOTS;
 
 /// 调度器任务槽总数（规范 N7/S7：init + 服务管理器 + MFS 服务端 +
 /// 网卡驱动 + 协议栈 + 4 个包管理客户端 + 服务，需要 >12）。
@@ -458,7 +462,8 @@ mod tests {
         let mut stacks = Vec::new();
         let mut s = Scheduler::new();
         unsafe {
-            for _ in 0..8 {
+            // [fix] NSLEEP 扩到 32 后, 表满/唤醒断言需要 NSLEEP 个真实任务
+            for _ in 0..NSLEEP {
                 let (v, top) = mkstack();
                 stacks.push(v);
                 s.spawn(0x1000, top);
@@ -474,11 +479,11 @@ mod tests {
         // 重复登记拒绝
         assert!(s.sleep_push(0, 300));
         assert!(!s.sleep_push(0, 400));
-        // 表满拒绝
+        // 表满拒绝 (NSLEEP 扩到 32 后, 断言用 usize 任务号)
         for t in 1..NSLEEP {
             assert!(s.sleep_push(t, 1000));
         }
-        assert!(!s.sleep_push(9, 1000));
+        assert!(!s.sleep_push(NSLEEP, 1000));
         // 退出任务的睡眠项到点也不该把它救活 (wake 忽略 dead)
         unsafe { s.exit_cur() };
         assert_eq!(s.sleep_wake(1000), NSLEEP - 1);
