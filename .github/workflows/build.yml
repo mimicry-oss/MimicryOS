@@ -79,28 +79,17 @@ jobs:
           if-no-files-found: warn
 
   mfs-flat:
-    runs-on: windows-latest
+    # [89 轮] 改用 Linux GCC 构建: MSVC 产物在 guest 内路径类 IPC -22
+    # 已坐实 (见 docs/1.0-SPEC-AUDIT.md), GCC 构建四进程链实测全通。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
-      - name: Compile with MSVC C89
+      - name: Build MFS flat binary with GCC
         working-directory: mfs
-        shell: cmd
-        run: cl /c /nologo /utf-8 /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_ipc.c mfs_mkmfs.c
-      - name: Link fixed base
-        working-directory: mfs
-        shell: cmd
-        run: link /nologo /FIXED /BASE:0x400000 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /MERGE:.rdata=.text /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_ipc.obj mfs_mkmfs.obj
-      - name: Extract text section
-        working-directory: mfs
-        shell: cmd
-        run: |
-          set PATH=%ProgramFiles%\LLVM\bin;%PATH%
-          python extract_text.py mfs.exe mfs.bin
+        run: sh build_gcc.sh
       - name: Show size
         working-directory: mfs
-        shell: cmd
-        run: dir mfs.bin layout.bin
+        run: ls -l mfs.bin layout.bin
       - uses: actions/upload-artifact@v4
         with:
           name: mfs-flat
