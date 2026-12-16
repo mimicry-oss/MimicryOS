@@ -52,7 +52,8 @@ recv 系统调用按端点令牌路由；空通道登记每通道等待者后阻
 **系统调用号**：0 read(键盘队列, 空则阻塞) · 1 画点/write(fd1→行11,
 fd2→行14, fd3→行20, fd4→行21) · 2 字形 · 4 IPC_SEND · 5 IPC_RECV · 6 OPEN
 · 7 WRF · 8 RDF · 9 VMO_CREATE · 10 VMO_GETADDR · 11 SPAWN(tmpfs ELF→新任务)
-· 12 YIELD · 13 FILL(先擦后画) · 14 SLEEP(tick 定时, 睡眠表 8 项) · 15 BRK
+· 18 IO_READ(rdi=令牌 rsi=port rdx=宽度1/2/4 → rax=值) · 19 IO_WRITE(rsi=port rdx=宽度 r10=value)
+· 22 DMA_ALLOC · 23 DMA_ADDR · 24 DMA_FREE · 12 YIELD · 13 FILL(先擦后画) · 14 SLEEP(tick 定时, 睡眠表 8 项) · 15 BRK
 (用户态 bump 堆, 16MB–32MB, 单次 ≤8MB, 按 2MB 叶放行) · 16 WAIT(取子任务
 退出码) · 17 BLKRD(rdi=令牌 rsi=LBA rdx=扇区数 r8=缓冲) · 18 BLKWR · 25 TASK_TERM
 · 26 TASK_WAIT · 27 CAP_GET · 28 EP_CREATE · 29 IPC_RECV_NB · 60 EXIT(死槽回收)

@@ -99,7 +99,12 @@ rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 - 父子退出语义已就位（SYS_WAIT 取退出码）
 - MFS ring3 服务已闭环（屏幕行 21 输出 OK）；快照 IPC 闭环已验证（行31 SNAP IPC OK）
 - init 引导闭环已跑通（行23 SVC OK）；svcmgr 服务循环 LOOKUP/START/STOP/CHECK_IN
-- 协议栈服务已启动（行32 NETSTACK READY）；网络数据面（RX/TX）仍在排查
+- 协议栈服务已启动（行32 NETSTACK READY）；网络 TX 数据面已打通（commit af978d3）：
+  guest 发出的 SYN 帧经 QEMU filter-dump pcap 核对，以太网/IP/TCP 各字段正确；
+  修复了内核按端口宽度分派 I/O、netdrv IO/PCI 系统调用传参、TSAD 用 virt、
+  令牌段偏移 0x1000、socket 帧补以太网头、TCP 按 dport 路由到 socket。
+  网络 RX 仍是遗留问题：网卡 RX 环有 ARP 包但 nic_recv 读到的 status 不一致，
+  guest 不回 ARP reply → 收不到 SYN-ACK → HTTP GET 未发出（详见 1.0-HANDOVER.md）。
 - 块设备区域固定为 LBA 20000 起、512 块（每块 8 扇区=4KB）
 
 ## 合流建议
