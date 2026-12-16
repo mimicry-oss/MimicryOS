@@ -34,8 +34,7 @@
 #define MFS_IPC_MKDIR  0x10
 
 /* 世代路径 */
-#define GEN_CURRENT "/mimicry/gen/current"
-#define GEN_NEW     "/mimicry/gen/0001"
+
 
 static void *memcpy(void *d, const void *s, unsigned int n) {
     unsigned char *dp = d; const unsigned char *sp = s; unsigned int i = 0;
@@ -206,13 +205,15 @@ static void mfs_close(unsigned int tok, unsigned int fd) {
     mfs_recv(tok, resp, &rl);
 }
 
-/* 激活 (规范 §4.2): 写新世代清单 → FSYNC → 写 current (最后写)。
- * [已知偏差 v1] MKDIR 在预编译 mfs.bin 返回 -22, 世代路径暂用根级
- * /gen-0001、/gen-current, 目录布局待 mfs-flat 重编后恢复。 */
+/* 激活 (规范 §4.2): MKDIR → 写新世代清单 → FSYNC → 写 current (最后写)。
+ * [89 轮] GCC 构建 mfs.bin 的 MKDIR/路径类操作正常, 恢复规范布局。 */
 static int activate(unsigned int tok) {
+    mfs_mkdir(tok, "/mimicry");
+    mfs_mkdir(tok, "/mimicry/gen");
+
     /* 1) 写新世代清单 (先写清单: store 路径 + 服务表) */
-    static const char gen_body[] = "/pkg.bin\n";
-    int fd = mfs_open(tok, "/gen-0001", 0x10 | 0x20 | 1);   /* O_CREAT|O_TRUNC|O_WRONLY */
+    static const char gen_body[] = "/mimicry/store/pkg.bin\n";
+    int fd = mfs_open(tok, "/mimicry/gen/0001", 0x10 | 0x20 | 1);   /* O_CREAT|O_TRUNC|O_WRONLY */
     if (fd < 0) return -1;
     if (mfs_write(tok, (unsigned)fd, 0, gen_body,
                   sizeof(gen_body) - 1) != 0) return -2;
@@ -221,7 +222,7 @@ static int activate(unsigned int tok) {
 
     /* 2) 写 current 指向新世代 (规范 §4.2: 最后写, 掉电安全) */
     static const char cur_body[] = "0001\n";
-    fd = mfs_open(tok, "/gen-current", 0x10 | 0x20 | 1);
+    fd = mfs_open(tok, "/mimicry/gen/current", 0x10 | 0x20 | 1);
     if (fd < 0) return -3;
     if (mfs_write(tok, (unsigned)fd, 0, cur_body,
                   sizeof(cur_body) - 1) != 0) return -4;

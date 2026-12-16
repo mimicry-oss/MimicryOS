@@ -43,7 +43,7 @@
 #define MFS_O_TRUNC   0x20
 
 /* store 路径 */
-#define STORE_PATH  "/pkg.bin"
+#define STORE_PATH  "/mimicry/store/pkg.bin"
 
 /* ---- 极简运行时 ---- */
 static void *memcpy(void *d, const void *s, unsigned int n) {
@@ -295,10 +295,23 @@ void unpack_main(void) {
         goto out;
     }
     {
-        /* [已知偏差 v1] guest 预编译 mfs.bin 的 MKDIR(0x10) 返回 -22
-         * (宿主机同源码全通, 疑预编译与源码不同步), v1 先用根路径
-         * 完成闭环; /mimicry/store 目录布局待 mfs-flat 重编后恢复。 */
-        up_trace('K');
+        /* 建目录 (规范 §4.1: /mimicry/store); 已存在则忽略。
+         * [fix 89 轮] GCC 构建 mfs.bin 的 MKDIR/路径类操作正常
+         * (MSVC 产物行为差异已坐实, 见 SPEC-AUDIT.md)。 */
+        {
+            static const char dirs[3][16] = { "/mimicry", "/mimicry/store", "/mimicry/gen" };
+            for (int i = 0; i < 3; i++) {
+                unsigned int dl = 0;
+                const char *d = dirs[i];
+                while (d[dl]) dl++;
+                memset(req, 0, 48);
+                req[0] = MFS_IPC_MKDIR & 0xFF; req[1] = (MFS_IPC_MKDIR >> 8) & 0xFF;
+                req[8] = (unsigned char)((dl + 1) & 0xFF);
+                for (unsigned int k = 0; k <= dl; k++) req[24 + k] = (unsigned char)d[k];
+                mfs_call(mfs_tok, req, 48, resp, &len_out);
+            }
+            up_trace('K');
+        }
 
         up_trace('K');   /* MKDIR 完成 */
         /* [金丝雀 v2] CLOSE(0x05, fd=0): 无路径操作, 宿主机语义 = -9 EBADF。
