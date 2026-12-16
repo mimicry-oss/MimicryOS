@@ -686,12 +686,15 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
                 }
                 MFS_INFLIGHT = cid0;
                 cid = mfs_srv;
-                // [debug] MFS CLI 路由命中: cid0 + op 渲染到行41 右侧 (fb 可靠)
+                // [debug] MFS 路由命中: 完整 48B 请求转存 0x2102c00 (覆盖式)
                 unsafe {
-                    fb_putchar(20, 41, b'0' + ((cid0 >> 4) & 0xF) as u8, 0x00FF00);
-                    fb_putchar(21, 41, b'0' + (cid0 & 0xF) as u8, 0x00FF00);
-                    fb_putchar(22, 41, b'0' + ((*buf.add(0) >> 4) & 0xF) as u8, 0x00FFFF);
-                    fb_putchar(23, 41, b'0' + (*buf.add(0) & 0xF) as u8, 0x00FFFF);
+                    let dmp = 0x2102c00usize as *mut u8;
+                    let mut i = 0usize;
+                    while i < 48 {
+                        core::ptr::write_volatile(dmp.add(i), *buf.add(i));
+                        i += 1;
+                    }
+                    core::ptr::write_volatile(0x2102c40usize as *mut u32, 0x4D465321u32); // '!SFM'
                 }
             } else if cid0 == mfs_srv {
                 // 通道 S 的令牌只写进了 mfs.bin 的令牌页 (0x3FF008), 客户端

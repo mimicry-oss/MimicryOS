@@ -144,6 +144,30 @@ static int mfs_call(unsigned int tok, const unsigned char *req, unsigned int req
     return 0;
 }
 
+/* 单次 NB recv (金丝雀排空用) */
+static int mfs_recv_once(unsigned int tok, unsigned char *resp,
+                         unsigned long long *resp_len) {
+    unsigned int cap_out = 0;
+    long long r;
+    register long long cap_ptr __asm__("r8") = (long long)(unsigned long long)&cap_out;
+    __asm__ volatile ("int $0x80"
+        : "=a"(r)
+        : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)tok),
+          "S"((long long)(unsigned long long)resp),
+          "d"((long long)(unsigned long long)resp_len),
+          "r"(cap_ptr)
+        : "%rcx", "%r11", "memory");
+    return (int)r;
+}
+
+/* status 8 个 hex nibble 入轨迹 */
+static void trace_status(unsigned char *resp) {
+    unsigned int st = (unsigned int)resp[0] | ((unsigned int)resp[1] << 8)
+                    | ((unsigned int)resp[2] << 16) | ((unsigned int)resp[3] << 24);
+    for (int k = 7; k >= 0; k--)
+        up_trace("0123456789ABCDEF"[(st >> (k * 4)) & 0xF]);
+}
+
 /* 收验证进程的数据 (端点 role 13) */
 static int vf_recv(unsigned int ep, unsigned char *buf, unsigned long long *len_out) {
     unsigned int cap_out = 0;
@@ -242,20 +266,40 @@ void unpack_main(void) {
         up_trace('K');
 
         up_trace('K');   /* MKDIR 完成 */
-        /* [金丝雀] CLOSE(0x05, fd=0): 无路径操作, 宿主机语义 = -9 EBADF。
-         * 若 guest 也回 -9 → 请求通道/布局正常, 问题在路径字节;
-         * 若回 -22 → 消息在传输中损坏。 */
+        /* [金丝雀 v2] CLOSE(0x05, fd=0): 无路径操作, 宿主机语义 = -9 EBADF。
+         * 先排空通道记录陈旧应答, 再发送, 发送后持续排空 2s 记录所有应答。 */
         {
+            int stale = 0;
+            for (int i = 0; i < 50; i++) {
+                len_out = 0;
+                if (mfs_recv_once(mfs_tok, resp, &len_out) != 0) break;
+                stale++;
+                trace_status(resp);
+                up_trace('|');
+            }
+            up_trace('D'); up_trace('|');   /* 排空完成, stale 计数后续无 */
             memset(req, 0, 48);
             req[0] = MFS_IPC_CLOSE & 0xFF; req[1] = (MFS_IPC_CLOSE >> 8) & 0xFF;
-            if (mfs_call(mfs_tok, req, 48, resp, &len_out) == 0) {
-                unsigned int st = (unsigned int)resp[0] | ((unsigned int)resp[1] << 8)
-                                | ((unsigned int)resp[2] << 16) | ((unsigned int)resp[3] << 24);
-                for (int k = 7; k >= 0; k--)
-                    up_trace("0123456789ABCDEF"[(st >> (k * 4)) & 0xF]);
-                up_trace('|');
-            } else {
-                up_trace('X'); up_trace('|');
+            int sent = 0;
+            for (int i = 0; i < 300 && !sent; i++) {
+                if (sys_call(SYS_IPC_SEND, (long long)mfs_tok,
+                             (long long)(unsigned long long)req, 48, 0) == 0)
+                    sent = 1;
+                else sys_call(SYS_SLEEP, 0, 1, 0, 0);
+            }
+            up_trace(sent ? 's' : 'S'); up_trace('|');
+            if (sent) {
+                int got = 0;
+                for (int i = 0; i < 200; i++) {
+                    len_out = 0;
+                    if (mfs_recv_once(mfs_tok, resp, &len_out) == 0) {
+                        got++;
+                        trace_status(resp);
+                        up_trace('|');
+                    }
+                    sys_call(SYS_SLEEP, 0, 1, 0, 0);
+                }
+                up_trace('E'); up_trace('|');
             }
         }
         /* OPEN store 文件 (O_CREAT|O_TRUNC|O_WRONLY) */
