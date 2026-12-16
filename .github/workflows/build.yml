@@ -157,6 +157,38 @@ jobs:
             /tmp/nets.log
           if-no-files-found: error
 
+  publish-mfs-bin:
+    # mfs-flat 重编产物回提交: guest 内 MFS 路径类操作 -22 的根治路径。
+    # 仅在 test/main 分支运行, 产物无变化时跳过 (防循环触发)。
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/test' || github.ref == 'refs/heads/main')
+    needs:
+      - mfs-flat
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: mfs-flat
+          path: artifact
+      - name: Commit rebuilt mfs.bin if changed
+        run: |
+          cp artifact/mfs/mfs.bin mfs/mfs.bin
+          cp artifact/mfs/layout.bin mfs/layout.bin
+          git config user.name "mfs-flat-bot"
+          git config user.email "mfs-flat-bot@users.noreply.github.com"
+          git add mfs/mfs.bin mfs/layout.bin
+          if git diff --cached --quiet; then
+            echo "mfs.bin unchanged, skip"
+          else
+            git commit -m "ci(mfs): mfs-flat 重编产物回提交 (源 ${{ github.sha }})"
+            git push
+          fi
+
   preview-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
