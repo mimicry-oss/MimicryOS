@@ -158,9 +158,9 @@ jobs:
           if-no-files-found: error
 
   publish-mfs-bin:
-    # mfs-flat 重编产物回提交: guest 内 MFS 路径类操作 -22 的根治路径。
-    # 仅在 test/main 分支运行, 产物无变化时跳过 (防循环触发)。
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/test' || github.ref == 'refs/heads/main')
+    # [已停用 89 轮] MSVC 产物在 guest 内路径类 IPC -22 已坐实,
+    # mfs.bin 改用 GCC 构建 (mfs/build_gcc.sh, 89 轮)。保留作业定义备查。
+    if: false
     needs:
       - mfs-flat
     runs-on: ubuntu-latest
