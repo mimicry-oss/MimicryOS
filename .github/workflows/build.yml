@@ -177,8 +177,10 @@ jobs:
           path: artifact
       - name: Commit rebuilt mfs.bin if changed
         run: |
-          cp artifact/mfs/mfs.bin mfs/mfs.bin
-          cp artifact/mfs/layout.bin mfs/layout.bin
+          # upload-artifact v4 以最小公共祖先 (mfs/) 为根: 文件在 artifact/ 顶层
+          find artifact -type f
+          cp $(find artifact -name mfs.bin) mfs/mfs.bin
+          cp $(find artifact -name layout.bin) mfs/layout.bin
           git config user.name "mfs-flat-bot"
           git config user.email "mfs-flat-bot@users.noreply.github.com"
           git add mfs/mfs.bin mfs/layout.bin
