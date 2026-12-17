@@ -232,5 +232,5 @@ jobs:
           files: |
             artifacts/mfs-flat/mfs.bin
             artifacts/kernel-elf/kernel.elf
-            artifacts/boot-image/mimicryos.img
+            artifacts/boot-image/myos.img
           prerelease: true
