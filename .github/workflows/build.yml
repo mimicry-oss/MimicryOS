@@ -138,7 +138,7 @@ jobs:
             echo quit
           ) | timeout 360 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
             -device rtl8139,netdev=n1 -netdev user,id=n1 \
-            -display none -monitor stdio -d int -D /tmp/nets.log >/dev/null 2>&1
+            -display none -monitor stdio -d int -D /tmp/nets.log >/dev/null 2>&1 || true
           {
             echo "# CI 诊断 (Actions runner, $(date -u +%FT%TZ))"
             echo
@@ -162,7 +162,7 @@ jobs:
         run: |
           git config user.name "homo-ai"
           git config user.email "178405635+homo-ai@users.noreply.github.com"
-          git add CI-DIAGNOSTICS.md
+          git add CI-DIAGNOSTICS.md 2>/dev/null || true
           git commit -m "ci(diag): Actions runner 屏幕诊断采样" || echo "nothing to commit"
           git push || echo "push skipped"
 
