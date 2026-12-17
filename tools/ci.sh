@@ -53,8 +53,9 @@ if [ "$FAIL" -eq 0 ]; then
     # 轮询截屏, 一旦行21 有内容 (MFS RING3 OK 或任何 Ring3 输出) 就收工
     rm -f "$SHOT"
     (
-        # [89 轮] GCC 构建 mfs.bin 自检略慢, 轮询窗 72s → 114s
-        for i in $(seq 1 19); do
+        # [89 轮] GCC 构建 mfs.bin 自检略慢; [92 轮] Actions TCG runner
+        # 慢 5-10x, 轮询窗放宽到 306s (本地检测到目标行即提前退出, 不变慢)
+        for i in $(seq 1 51); do
             sleep 5
             echo "screendump $SHOT"
             sleep 1
@@ -78,7 +79,7 @@ PYEOF_BOOT
             fi
         done
         echo quit
-    ) | timeout 130 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+    ) | timeout 330 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
         -netdev user,id=n0 -device rtl8139,netdev=n0 \
         -display none -monitor stdio >/dev/null 2>&1
     [ -f "$SHOT" ] || { echo "!! 未捕获到屏幕截图"; FAIL=1; }
@@ -219,8 +220,8 @@ if [ "$FAIL" -eq 0 ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q rt
     echo "-- [extra] 网卡场景检查 (RTL8139) --"
     NSHOT=/tmp/mimicry_ci_nic.ppm
     rm -f "$NSHOT"
-    ( sleep 20; echo "screendump $NSHOT"; sleep 2; echo quit ) | \
-        timeout 45 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+    ( sleep 60; echo "screendump $NSHOT"; sleep 2; echo quit ) | \
+        timeout 130 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
         -device rtl8139,netdev=n1 -netdev user,id=n1 \
         -display none -monitor stdio >/dev/null 2>&1
     if [ -f "$NSHOT" ]; then
