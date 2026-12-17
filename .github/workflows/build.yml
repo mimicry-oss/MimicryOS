@@ -127,6 +127,11 @@ jobs:
           /tmp/bootboot/mkbootimg/mkbootimg iso_build/myos.json iso_build/myos.img
       - name: Run CI checks (boot + snapshot + net)
         run: bash tools/ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-image
+          path: iso_build/myos.img
+          if-no-files-found: error
       - name: Boot and capture diagnostics on failure
         if: failure()
         run: |
