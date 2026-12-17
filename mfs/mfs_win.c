@@ -17,6 +17,23 @@
 
 /* ---- 附录 A：系统调用桩（号, rdi, rsi, rdx, r8 → rax）---- */
 #pragma section(".text")
+/* [fix 89 轮] 双 ABI 桩: 桩字节必须匹配调用方的参数寄存器约定。
+ * MSVC (Win64): 号=rcx, 参=rdx/r8/r9/[rsp+28h]
+ * GCC (SysV):   号=rdi, 参=rsi/rdx/rcx/r8
+ * 用错 ABI 时寄存器全错位, mfs_main 第一句就崩 (89 轮实测)。 */
+#ifdef __GNUC__
+static const unsigned char sys_call_code[] = {
+    0x57, 0x56,                     /* push rdi; push rsi */
+    0x48, 0x89, 0xF8,               /* mov rax, rdi  (号) */
+    0x48, 0x89, 0xF7,               /* mov rdi, rsi  (参1) */
+    0x48, 0x89, 0xD6,               /* mov rsi, rdx  (参2) */
+    0x48, 0x89, 0xCA,               /* mov rdx, rcx  (参3) */
+                                    /* r8 = 参4, 直通 */
+    0xCD, 0x80,                     /* int 0x80 */
+    0x5E, 0x5F,                     /* pop rsi; pop rdi */
+    0xC3                            /* ret */
+};
+#else
 __declspec(allocate(".text")) static const unsigned char sys_call_code[] = {
     0x57, 0x56,                     /* push rdi; push rsi */
     0x48, 0x89, 0xC8,               /* mov rax, rcx */
@@ -28,6 +45,7 @@ __declspec(allocate(".text")) static const unsigned char sys_call_code[] = {
     0x5E, 0x5F,                     /* pop rsi; pop rdi */
     0xC3                            /* ret */
 };
+#endif
 typedef __int64 (*sys_call_fn)(__int64, __int64, __int64, __int64, __int64);
 #define sys_call ((sys_call_fn)sys_call_code)
 

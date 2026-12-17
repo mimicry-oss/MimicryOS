@@ -675,8 +675,9 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u3
         let mfs_srv = unsafe { mfs_srv_cid() } as usize;
         let mfs_cli = unsafe { mfs_cli_cid() } as usize;
         let mfs_u6 = unsafe { mfs_u6_cid() } as usize;
+        let mfs_pkg = unsafe { mfs_pkg_cid() } as usize;
         if mfs_srv != usize::MAX {
-            if cid0 == mfs_cli || cid0 == mfs_u6 {
+            if cid0 == mfs_cli || cid0 == mfs_u6 || cid0 == mfs_pkg {
                 if MFS_INFLIGHT != usize::MAX {
                     // [fix] 返回 -4 (非 -1): -1 会被 syscall 层当作"队列满"
                     // 登记发送等待者 (只在通道被消费时唤醒) → 调用方永久
@@ -1194,6 +1195,10 @@ extern "C" {
     fn mfs_srv_cid_set(c: u32);
     fn mfs_u6_cid() -> u32;
     fn mfs_u6_cid_set(c: u32);
+    fn mfs_pkg_cid() -> u32;
+    fn mfs_pkg_cid_set(c: u32);
+    fn mfs_pkg_cli() -> u32;
+    fn mfs_pkg_cli_set(c: u32);
     fn mfs_ep_cli() -> u32;
     fn mfs_ep_cli_set(c: u32);
     fn hw_range_add(base: u16, mask: u16) -> u32;
@@ -1391,12 +1396,15 @@ unsafe fn spawn_mfs_app() -> u64 {
     const MFS_EP_TOKEN: u64 = 0x003F_F008;
     const MFSCLI_TOKEN: u64 = 0x003F_F00C;   // shell 客户端
     const MFS_U6_TOKEN: u64 = 0x003F_F010;   // userland6 快照演示客户端
+    const MFS_PKG_TOKEN: u64 = 0x003F_F014;  // 包管理器链客户端 (89 轮)
     patch_user_region(MFS_EP_TOKEN);
     patch_user_region(MFSCLI_TOKEN);
     patch_user_region(MFS_U6_TOKEN);
+    patch_user_region(MFS_PKG_TOKEN);
     core::ptr::write_volatile(MFS_EP_TOKEN as *mut u32, mfs_ep_srv());
     core::ptr::write_volatile(MFSCLI_TOKEN as *mut u32, mfs_ep_cli());
     core::ptr::write_volatile(MFS_U6_TOKEN as *mut u32, MFS_U6_TOK);
+    core::ptr::write_volatile(MFS_PKG_TOKEN as *mut u32, mfs_pkg_cli());
 
     // 栈离 .data 尾部 (0x40BFE0) 留足 ~460KB 余量, 避免下溢踩数据区
     let stk = 0x48_0000u64;
@@ -2429,6 +2437,7 @@ static mut IPC_SCRATCH: [u8; 64] = [0; 64];
 static mut MFS_SRV_CID: usize = usize::MAX;
 static mut MFS_CLI_CID: usize = usize::MAX;
 static mut MFS_U6_CID: usize = usize::MAX;
+static mut MFS_PKG_CID: usize = usize::MAX;
 static mut MFS_INFLIGHT: usize = usize::MAX;
 static mut MFS_U6_TOK: u32 = 0;
 // netstack socket 主端点: 同 MFS 一样拆成客户端/服务端两条通道 + 网关,
@@ -2667,6 +2676,20 @@ pub extern "C" fn rust_tasks_init() -> i32 {
                     mfs_srv_cid_set(scid as u32);
                     mfs_cli_cid_set(ccid as u32);
                     mfs_u6_cid_set(u6cid as u32);
+                    // [89 轮] 包管理器链专用客户端通道 (应答隔离:
+                    // userland6 快照演示与 unpack/act 共用 U6 通道时
+                    // 应答在共享 FIFO 交错串户)
+                    let e4 = rust_ep_create(0);
+                    let pkcid = match caps_opt() {
+                        Some(c) => match (*c).lookup(e4) {
+                            Some((_t, id)) => id as usize,
+                            None => usize::MAX,
+                        },
+                        None => usize::MAX,
+                    };
+                    mfs_pkg_cli_set(e4);
+                    mfs_pkg_cid_set(pkcid as u32);   // [fix] 通道号 (非令牌!): 网关匹配 cid0 用
+                    MFS_PKG_CID = pkcid;
                 }
             }
         }

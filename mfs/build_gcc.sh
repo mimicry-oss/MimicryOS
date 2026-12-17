@@ -18,15 +18,13 @@ LD=${LD:-x86_64-linux-gnu-ld}
 OBJCOPY=${OBJCOPY:-x86_64-linux-gnu-objcopy}
 NM=${NM:-x86_64-linux-gnu-nm}
 CFLAGS="-std=gnu99 -ffreestanding -fno-stack-protector -fomit-frame-pointer
- -O1 -mno-red-zone -I. -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-unknown-pragmas"
+ -O1 -mno-red-zone -fcf-protection=branch -I. -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-unknown-pragmas"
 
 rm -f /tmp/mfs_gcc_*.o mfs_gcc.bin mfs_gcc.elf
 
-# mfs_win.c 含 MSVC 专用语法 (__declspec/__int64), 构建时替换
-sed -e 's/__declspec(allocate("\.text"))//' \
-    -e 's/__int64/long long/g' mfs_win.c > /tmp/mfs_win_gcc.c
-
-$CC $CFLAGS -c /tmp/mfs_win_gcc.c -o /tmp/mfs_gcc_win.o
+# __int64 为 MSVC 类型, GCC 下用宏兼容 (源码内 #ifdef 已处理桩 ABI)
+$CC $CFLAGS -D'__int64=long long' -Wno-unknown-pragmas \
+    -c mfs_win.c -o /tmp/mfs_gcc_win.o
 for s in mfs_base mfs_tree mfs_ops mfs_log mfs_compact mfs_ipc mfs_mkmfs; do
     $CC $CFLAGS -c $s.c -o /tmp/mfs_gcc_$s.o
 done

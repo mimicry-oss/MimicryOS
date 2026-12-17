@@ -113,7 +113,7 @@ static int sock_send(unsigned int ep, const unsigned char *buf, unsigned int len
  * 让调用方重试 — 规范 N10)。有限次重试后放弃。 */
 static int ctl_send_retry(unsigned int ep, const unsigned char *buf,
                           unsigned int len) {
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 3000; i++) {  /* [89 轮] 慢主机容忍 */
         int r = sock_send(ep, buf, len);
         if (r == 0) {
             return 0;
@@ -151,7 +151,7 @@ static int recv_ns_resp(unsigned int ep, unsigned char *buf,
                         unsigned int *cap_out) {
     int ndisc = 0;
     unsigned char last_op = 0, m0 = 0, m1 = 0, m2 = 0;
-    for (int tries = 0; tries < 300; tries++) {
+    for (int tries = 0; tries < 3000; tries++) {  /* [89 轮] 慢主机容忍: 3s→30s */
         /* [debug] 每 50 轮打心跳到 fd11/行28 */
         if ((tries % 50) == 49)
             sys_call(SYS_WRITE, 11, (long long)(unsigned long long)"*\n", 2, 0);
@@ -341,7 +341,7 @@ static int http_fetch(unsigned int ns_main, const char *path,
     unsigned off = 0;
     {
         int rounds = 0;
-        while (rounds < 300) {
+        while (rounds < 900) {  /* [89 轮] 慢主机容忍: 30s→90s */
             unsigned long long blen = 0;
             int r = sock_recv(data_ep, msg, &blen);
             if (r == 0) {

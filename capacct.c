@@ -23,6 +23,7 @@ static unsigned int act_ep_v;      /* 解包→激活 控制链端点 (规范 §
 static unsigned int mfs_cli_cid_v = 0xFFFF;  /* usize::MAX 等价 */
 static unsigned int mfs_srv_cid_v = 0xFFFF;
 static unsigned int mfs_u6_cid_v = 0xFFFF;
+static unsigned int mfs_pkg_cid_v = 0xFFFF;  /* 包管理器链专用客户端通道 */
 static unsigned int init_spawn_c;
 static unsigned int init_ready_ep_c;
 static unsigned int init_fs_ready_ep_c;
@@ -60,6 +61,11 @@ unsigned int mfs_srv_cid(void) { return mfs_srv_cid_v; }
 void mfs_srv_cid_set(unsigned int c) { mfs_srv_cid_v = c; }
 unsigned int mfs_u6_cid(void) { return mfs_u6_cid_v; }
 void mfs_u6_cid_set(unsigned int c) { mfs_u6_cid_v = c; }
+unsigned int mfs_pkg_cid(void) { return mfs_pkg_cid_v; }
+void mfs_pkg_cid_set(unsigned int c) { mfs_pkg_cid_v = c; }
+static unsigned int mfs_pkg_cli_v;
+unsigned int mfs_pkg_cli(void) { return mfs_pkg_cli_v; }
+void mfs_pkg_cli_set(unsigned int c) { mfs_pkg_cli_v = c; }
 unsigned int payload_token(void) { return payload_tok; }
 void payload_token_set(unsigned int c) { payload_tok = c; }
 unsigned int payload2_token(void) { return payload2_tok; }

@@ -25,7 +25,8 @@
  * (金丝雀: 无路径 CLOSE(fd=0) 也 -22, 宿主机 -9), 原因未明;
  * 0x3FF010 (userland6 快照演示通道) 实测可用 (SNAP 行 OK), 其演示
  * 已完成通道空闲, 改用之。 */
-#define MFSCLI_TOKEN  0x003FF010UL
+/* [89 轮] 包管理器链专用 MFS 客户端通道 (应答隔离, 见 unpack_main.c) */
+#define MFSCLI_TOKEN  0x003FF014UL
 
 /* MFS IPC op (mfs.h) */
 #define MFS_IPC_OPEN   0x01
@@ -201,6 +202,43 @@ void unpack_main(void) {
         goto out;
     }
 
+    /* [89 轮] FS 就绪门控 (规范 init §4 硬顺序的客户端侧等价):
+     * mfs.bin 自检+格式化需 20s+, 慢主机更久; 在 FS 挂载完成前
+     * 一切 MFS 请求都会 -EINVAL。轮询 SNAP_LIST (快照演示同款 op,
+     * 已验证可用) 直到 status >= 0 (挂载完成, 空列表) 或出现其他
+     * 确定应答, 预算 60s。 */
+    {
+        unsigned int fs_tok = *(volatile unsigned int *)0x003FF010UL;
+        int ready = 0;
+        up_trace('F');   /* FS 就绪等待开始 */
+        if (fs_tok != 0) {
+            memset(req, 0, 48);
+            req[0] = 0x23;   /* MFS_IPC_SNAP_LIST */
+            for (int i = 0; i < 60000 && !ready; i++) {  /* 600s: 慢主机(锁屏降频)容忍 */
+                if (sys_call(SYS_IPC_SEND, (long long)fs_tok,
+                             (long long)(unsigned long long)req, 48, 0) == 0) {
+                    for (int j = 0; j < 100; j++) {
+                        len_out = 0;
+                        if (mfs_recv_once(fs_tok, resp, &len_out) == 0) {
+                            unsigned int st = (unsigned int)resp[0]
+                                | ((unsigned int)resp[1] << 8)
+                                | ((unsigned int)resp[2] << 16)
+                                | ((unsigned int)resp[3] << 24);
+                            /* -22 = 未挂载/未就绪, 继续等; 其余视为就绪 */
+                            if (st != 0xFFFFFFEAu) { ready = 1; }
+                            break;
+                        }
+                        sys_call(SYS_SLEEP, 0, 1, 0, 0);
+                    }
+                } else {
+                    sys_call(SYS_SLEEP, 0, 5, 0, 0);
+                }
+                if (!ready) sys_call(SYS_SLEEP, 0, 5, 0, 0);
+            }
+            up_trace(ready ? 'R' : 'T'); up_trace('|');
+        }
+    }
+
     /* [隔离实验 88→89] 启动即发 CLOSE(fd=0) 金丝雀走 shell 通道
      * (0x3FF00C, boot 期无任何其他 MFS 流量):
      *   -9  → guest MFS IPC 本身正常, 之前 -22 为后续干扰所致
@@ -308,7 +346,16 @@ void unpack_main(void) {
                 req[0] = MFS_IPC_MKDIR & 0xFF; req[1] = (MFS_IPC_MKDIR >> 8) & 0xFF;
                 req[8] = (unsigned char)((dl + 1) & 0xFF);
                 for (unsigned int k = 0; k <= dl; k++) req[24 + k] = (unsigned char)d[k];
-                mfs_call(mfs_tok, req, 48, resp, &len_out);
+                if (mfs_call(mfs_tok, req, 48, resp, &len_out) == 0) {
+                    /* [debug] MKDIR 应答 status 低 2 字节入轨迹 */
+                    unsigned int st = (unsigned int)resp[0] | ((unsigned int)resp[1] << 8);
+                    up_trace("0123456789ABCDEF"[(st >> 12) & 0xF]);
+                    up_trace("0123456789ABCDEF"[(st >> 8) & 0xF]);
+                    up_trace("0123456789ABCDEF"[(st >> 4) & 0xF]);
+                    up_trace("0123456789ABCDEF"[st & 0xF]);
+                } else {
+                    up_trace('m'); up_trace('m');
+                }
             }
             up_trace('K');
         }
@@ -393,7 +440,16 @@ void unpack_main(void) {
             unsigned int value = 0;
             int st = mfs_resp(resp, &value);
             if (st != 0) {
-                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP OPEN FAIL\n", 13, 0);
+                /* [debug] OPEN 失败: status 低 16 位上屏 */
+                char msg[24];
+                msg[0] = 'U'; msg[1] = 'P'; msg[2] = ' '; msg[3] = 'O'; msg[4] = 'P';
+                msg[5] = ' '; msg[6] = 'E'; msg[7] = 'N'; msg[8] = ' ';
+                msg[9] = "0123456789ABCDEF"[(st >> 12) & 0xF];
+                msg[10] = "0123456789ABCDEF"[(st >> 8) & 0xF];
+                msg[11] = "0123456789ABCDEF"[(st >> 4) & 0xF];
+                msg[12] = "0123456789ABCDEF"[st & 0xF];
+                msg[13] = '\n';
+                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)msg, 14, 0);
                 goto out;
             }
             /* WRITE 分片 (inline ≤24B, 显式偏移, 规范 9 节) */
@@ -424,7 +480,14 @@ void unpack_main(void) {
             req[0] = MFS_IPC_CLOSE & 0xFF;
             mfs_call(mfs_tok, req, 48, resp, &len_out);
             if (werr || total != dlen) {
-                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)"UP WRITE FAIL\n", 14, 0);
+                char msg[24];
+                msg[0] = 'U'; msg[1] = 'P'; msg[2] = ' '; msg[3] = 'W'; msg[4] = 'R';
+                msg[5] = ' '; msg[6] = 'F'; msg[7] = ' '; msg[8] = 't'; msg[9] = '=';
+                unsigned int v = total; int p = 10;
+                if (v == 0) msg[p++] = '0';
+                else { char dg[10]; int dn = 0; while (v) { dg[dn++] = (char)('0' + v % 10); v /= 10; } while (dn) msg[p++] = dg[--dn]; }
+                msg[p++] = '\n';
+                sys_call(SYS_WRITE, UNPACK_LOG_FD, (long long)(unsigned long long)msg, (long long)p, 0);
                 goto out;
             }
         }
