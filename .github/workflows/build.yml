@@ -102,6 +102,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - mfs-flat
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -123,28 +125,46 @@ jobs:
           /tmp/bootboot/mkbootimg/mkbootimg iso_build/myos.json iso_build/myos.img
       - name: Run CI checks (boot + snapshot + net)
         run: bash tools/ci.sh
-      - name: Boot with NIC and capture diagnostics
+      - name: Boot and capture diagnostics on failure
+        if: failure()
         run: |
           rm -f /tmp/netshot.ppm /tmp/nets.log
           (
-            for i in $(seq 1 24); do
+            for i in $(seq 1 60); do
               sleep 5
               echo "screendump /tmp/netshot.ppm"
               sleep 1
             done
             echo quit
-          ) | timeout 150 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+          ) | timeout 360 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
             -device rtl8139,netdev=n1 -netdev user,id=n1 \
             -display none -monitor stdio -d int -D /tmp/nets.log >/dev/null 2>&1
-          ls -l /tmp/netshot.ppm /tmp/nets.log
-      - name: Upload diagnostics
-        uses: actions/upload-artifact@v4
-        with:
-          name: net-e2e
-          path: |
-            /tmp/netshot.ppm
-            /tmp/nets.log
-          if-no-files-found: error
+          {
+            echo "# CI 诊断 (Actions runner, $(date -u +%FT%TZ))"
+            echo
+            echo "## 屏幕行内容 (每 30s 采样)"
+            for f in /tmp/netshot.ppm; do
+              [ -f "$f" ] || continue
+              for r in 20 21 22 23 32 33 34 35 36 37; do
+                echo "- 行$r: $(python3 tools/decode_row.py "$f" font.psf $r 2>/dev/null || echo '(解码失败)')"
+              done
+            done
+            echo
+            echo "## int 日志规模与最后异常"
+            if [ -f /tmp/nets.log ]; then
+              echo "- 日志行数: $(wc -l < /tmp/nets.log)"
+              grep -v 'v=80\|v=20 ' /tmp/nets.log | tail -6 || true
+            fi
+          } > CI-DIAGNOSTICS.md
+          cat CI-DIAGNOSTICS.md
+      - name: Commit diagnostics back
+        if: failure()
+        run: |
+          git config user.name "homo-ai"
+          git config user.email "178405635+homo-ai@users.noreply.github.com"
+          git add CI-DIAGNOSTICS.md
+          git commit -m "ci(diag): Actions runner 屏幕诊断采样" || echo "nothing to commit"
+          git push || echo "push skipped"
 
   publish-mfs-bin:
     # [已停用 89 轮] MSVC 产物在 guest 内路径类 IPC -22 已坐实,
