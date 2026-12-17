@@ -116,7 +116,9 @@ jobs:
           git clone --depth 1 https://gitlab.com/bztsrc/bootboot.git /tmp/bootboot
           make -C /tmp/bootboot/mkbootimg
       - name: Build kernel
-        run: make kernel.elf
+        # [fix 92 轮] runner 装了 clang, Makefile 自动选 clang/ld.lld 路径,
+        # 该路径在 Linux 上未验证 (三重故障); 强制与本地验证一致的 GCC 链
+        run: make kernel.elf CC=gcc LD=ld OBJCOPY=objcopy CROSS_AS=as
       - name: Package image
         run: |
           mkdir -p boot/sys
