@@ -1,0 +1,6 @@
+test_hash
+test_sign
+test_archive
+test_gen
+*.o
+*.pem

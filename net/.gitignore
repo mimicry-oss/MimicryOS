@@ -1,0 +1,8 @@
+# M0 主机侧测试的编译产物（不入库）
+test_frame
+test_eth
+test_tcp
+test_dns
+test_stack
+test_http
+*.o

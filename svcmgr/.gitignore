@@ -1,0 +1,4 @@
+test_svcmgr
+*.o
+ring3.bin
+ring3.elf

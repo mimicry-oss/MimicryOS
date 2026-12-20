@@ -56,16 +56,43 @@ ata_wait_drq:
     xor %r9d, %r9d
 1:  movw $0x1F7, %dx
     inb %dx, %al
+    testb $0x80, %al            /* BSY 未清: 继续等, 否则残留 DRQ 会让我们提前写数据 */
+    jnz 4f
     testb $0x08, %al            /* DRQ */
     jnz 2f
     testb $0x01, %al            /* ERR 提前退出 */
     jnz 3f
-    inc %r9d
+4:  inc %r9d
     cmpq $5000000, %r9
     jb 1b
+    jmp 3f
 3:  movl $-1, %eax
     ret
 2:  xor %eax, %eax
+    ret
+
+
+/* ---- 内部: 排干残留数据 (DRQ=1 时读走 512 字节) ----
+ * 设备在 IDENTIFY/上一次命令后可能仍有数据待取, 不排干会把旧数据
+ * 当成本次读结果, 或让写命令提前放行导致数据被丢弃。 */
+ata_drain:
+    pushq %rcx
+    pushq %rdi
+    pushq %rax
+    movw $0x1F7, %dx
+    inb %dx, %al
+    testb $0x08, %al
+    jz 9f
+    subq $512, %rsp
+    movq %rsp, %rdi
+    movw $0x1F0, %dx
+    cld
+    movl $256, %ecx
+    rep insw
+    addq $512, %rsp
+9:  popq %rax
+    popq %rdi
+    popq %rcx
     ret
 
 /* ---- ata_drv_init: IDENTIFY DEVICE, 探测 LBA48 ---- */
@@ -134,7 +161,9 @@ ata_drv_has48:
     ret
 
 /* ---- ata_drv_read(rdi=lba u64, rsi=count, rdx=buf) -> eax: 0/-1 ----
- * LBA48 读: 两次写扇区数/LBA (高低字节), 命令 0x24, rep insw */
+ * LBA48 读: 0x1F6 高半字节=LBA[47:24], 0x1F2/0x1E=count 低/高,
+ * 0x1F3/0x1F4/0x1F5 = LBA[23:0], 命令 0x24; LBA28 命令 0x20.
+ * rep insw 按扇区读 (每扇区前等 DRQ) */
 .globl ata_drv_read
 ata_drv_read:
     pushq %rbx
@@ -144,35 +173,17 @@ ata_drv_read:
     movq %rdx, %r12             /* buf */
     movq %rsi, %r13             /* count */
     movq %rdi, %r14             /* lba */
-    /* 等 BSY */
     call ata_wait_bsy
-    /* 设备寄存器: 0x40 | (master) */
+    call ata_drain
+    movabsq $ata_drv_lba48, %rax
+    cmpb $0, (%rax)
+    jne .rd48
     movw $0x1F6, %dx
-    movb $0x40, %al
+    movb $0xE0, %al
     outb %al, %dx
-    /* 扇区数高字节 */
-    movw $0x1F2, %dx
-    movl %r13d, %eax
-    shrl $8, %eax
-    outb %al, %dx
-    /* LBA 高 3 字节 (bits 24-47) */
-    movw $0x1F3, %dx
-    movl %r14d, %eax
-    shrl $24, %eax
-    outb %al, %dx
-    movw $0x1F4, %dx
-    movl %r14d, %eax
-    shrl $32, %eax
-    outb %al, %dx
-    movw $0x1F5, %dx
-    movl %r14d, %eax
-    shrl $40, %eax
-    outb %al, %dx
-    /* 扇区数低字节 */
     movw $0x1F2, %dx
     movl %r13d, %eax
     outb %al, %dx
-    /* LBA 低 3 字节 (bits 0-23) */
     movw $0x1F3, %dx
     movl %r14d, %eax
     outb %al, %dx
@@ -184,21 +195,59 @@ ata_drv_read:
     movl %r14d, %eax
     shrl $16, %eax
     outb %al, %dx
-    /* 命令 0x24 = 读 LBA48 */
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
+    movw $0x1F7, %dx
+    movb $0x20, %al
+    outb %al, %dx
+    jmp .rd_sector
+.rd48:
+    movw $0x1F6, %dx
+    movl %r14d, %eax
+    shrl $24, %eax
+    andl $0x0F, %eax
+    orl $0xE0, %eax
+    outb %al, %dx
+    movw $0x1F2, %dx
+    movl %r13d, %eax
+    outb %al, %dx
+    movw $0x1E, %dx
+    xor %eax, %eax
+    outb %al, %dx
+    movw $0x1F3, %dx
+    movl %r14d, %eax
+    outb %al, %dx
+    movw $0x1F4, %dx
+    movl %r14d, %eax
+    shrl $8, %eax
+    outb %al, %dx
+    movw $0x1F5, %dx
+    movl %r14d, %eax
+    shrl $16, %eax
+    outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
     movw $0x1F7, %dx
     movb $0x24, %al
     outb %al, %dx
-    /* 等数据就绪 */
+.rd_sector:
+    movq %r12, %rdi
+    movl %r13d, %ebx
+.rd_loop:
+    testl %ebx, %ebx
+    jz .rd_ok
     call ata_wait_drq
     testl %eax, %eax
     js .rd_fail
-    /* rep insw: count*256 字 */
     movw $0x1F0, %dx
-    movq %r12, %rdi
+    movl $256, %ecx
     cld
-    movl %r13d, %ecx
-    shll $8, %ecx               /* count * 256 字 */
     rep insw
+    decl %ebx
+    jmp .rd_loop
+.rd_ok:
     movl $0, %eax
     jmp .rd_out
 .rd_fail:
@@ -211,7 +260,8 @@ ata_drv_read:
     ret
 
 /* ---- ata_drv_write(rdi=lba, rsi=count, rdx=buf) -> eax: 0/-1 ----
- * LBA48 写: 数据 rep outsw 后 cache flush (0xE7) */
+ * LBA48 写: 同读的寄存器序列, 命令 0x34; LBA28 命令 0x30.
+ * rep outsw 按扇区写, cache flush (0xE7) ---- */
 .globl ata_drv_write
 ata_drv_write:
     pushq %rbx
@@ -222,24 +272,12 @@ ata_drv_write:
     movq %rsi, %r13             /* count */
     movq %rdi, %r14             /* lba */
     call ata_wait_bsy
+    call ata_drain
+    movabsq $ata_drv_lba48, %rax
+    cmpb $0, (%rax)
+    jne .wr48
     movw $0x1F6, %dx
-    movb $0x40, %al
-    outb %al, %dx
-    movw $0x1F2, %dx
-    movl %r13d, %eax
-    shrl $8, %eax
-    outb %al, %dx
-    movw $0x1F3, %dx
-    movl %r14d, %eax
-    shrl $24, %eax
-    outb %al, %dx
-    movw $0x1F4, %dx
-    movl %r14d, %eax
-    shrl $32, %eax
-    outb %al, %dx
-    movw $0x1F5, %dx
-    movl %r14d, %eax
-    shrl $40, %eax
+    movb $0xE0, %al
     outb %al, %dx
     movw $0x1F2, %dx
     movl %r13d, %eax
@@ -255,21 +293,59 @@ ata_drv_write:
     movl %r14d, %eax
     shrl $16, %eax
     outb %al, %dx
-    /* 命令 0x34 = 写 LBA48 */
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
+    movw $0x1F7, %dx
+    movb $0x30, %al
+    outb %al, %dx
+    jmp .wr_sector
+.wr48:
+    movw $0x1F6, %dx
+    movl %r14d, %eax
+    shrl $24, %eax
+    andl $0x0F, %eax
+    orl $0xE0, %eax
+    outb %al, %dx
+    movw $0x1F2, %dx
+    movl %r13d, %eax
+    outb %al, %dx
+    movw $0x1E, %dx
+    xor %eax, %eax
+    outb %al, %dx
+    movw $0x1F3, %dx
+    movl %r14d, %eax
+    outb %al, %dx
+    movw $0x1F4, %dx
+    movl %r14d, %eax
+    shrl $8, %eax
+    outb %al, %dx
+    movw $0x1F5, %dx
+    movl %r14d, %eax
+    shrl $16, %eax
+    outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
     movw $0x1F7, %dx
     movb $0x34, %al
     outb %al, %dx
+.wr_sector:
+    movq %r12, %rsi
+    movl %r13d, %ebx
+.wr_loop:
+    testl %ebx, %ebx
+    jz .wr_flush
     call ata_wait_drq
     testl %eax, %eax
     js .wr_fail
-    /* rep outsw: count*256 字 */
     movw $0x1F0, %dx
-    movq %r12, %rsi
+    movl $256, %ecx
     cld
-    movl %r13d, %ecx
-    shll $8, %ecx
     rep outsw
-    /* cache flush (0xE7) + 等 BSY 清 */
+    decl %ebx
+    jmp .wr_loop
+.wr_flush:
     movw $0x1F7, %dx
     movb $0xE7, %al
     outb %al, %dx
@@ -284,3 +360,4 @@ ata_drv_write:
     popq %r12
     popq %rbx
     ret
+

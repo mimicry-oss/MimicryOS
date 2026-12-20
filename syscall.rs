@@ -8,10 +8,25 @@ pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_PUTPIXEL: u64 = 1;
 pub const SYS_GLYPH: u64 = 2;
+pub const SYS_IO_READ: u64 = 3;       /* rdi=IO cap, rsi=port, rdx=size(1/2/4) → rax=value */
 pub const SYS_FILL: u64 = 13;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_IO_WRITE: u64 = 19;     /* rdi=IO cap, rsi=port, rdx=size, r10=value → rax=0 */
+pub const SYS_PCI_READ: u64 = 20;     /* rdi=IO cap, rsi=bus, rdx=slot, r10=func, r8=off → rax=value */
+pub const SYS_PCI_WRITE: u64 = 21;    /* rdi=IO cap, rsi=bus, rdx=slot, r10=func, r8=off, r9=value → rax=0 */
+pub const SYS_DMA_ALLOC: u64 = 22;    /* rdi=IO cap, rsi=pages → rax=句柄 */
+pub const SYS_DMA_ADDR: u64 = 23;     /* rdi=IO cap, rsi=句柄, rdx=out[2] → rax=0 */
+pub const SYS_DMA_FREE: u64 = 24;     /* rdi=IO cap, rsi=句柄 → rax=0 */
+pub const SYS_TASK_TERM: u64 = 25;    /* rdi=TASK cap, rsi=任务槽号 → rax=0 */
+pub const SYS_TASK_WAIT: u64 = 26;    /* rdi=TASK cap, rsi=子槽号, rdx=out[1](退出码) → rax=0 */
+pub const SYS_CAP_GET: u64 = 27;      /* rdi=用途编号 → rax=能力令牌 (0=失败) */
+pub const SYS_EP_CREATE: u64 = 28;   /* 规范 N5: rdi=用途 → rax=新端点令牌 (0=失败) */
+pub const SYS_IPC_RECV_NB: u64 = 29;  /* 非阻塞收: 通道空立即返回 u64::MAX, 不挂起 */
+pub const SYS_SHUTDOWN: u64 = 61;    /* init §7: 关机 (仅 init 可用) */
+pub const SYS_REBOOT: u64 = 62;      /* init §7: 重启 (仅 init 可用) */
 
 pub const CAP_FRAMEBUF: u32 = capability::CAP_VMO; // 帧缓冲就是一种 VMO
+pub const CAP_IOPORT: u32 = capability::CAP_IOPORT; /* I/O 端口与 PCI 配置访问能力 */
 
 /// 与跳板压栈布局一一对应（内存升序 = 压栈逆序）
 #[repr(C)]

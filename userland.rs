@@ -11,11 +11,11 @@ const SYS_GLYPH: u64 = 2;
 
 // 真令牌由内核在发能力时写入 (capability 的槽位不从 1 起)
 fn token() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_TOKEN) as u64 }
+    unsafe { crate::payload_token() as u64 }
 }
 
 fn token_ep() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_EP) as u64 }
+    unsafe { crate::payload_ep0() as u64 }
 }
 
 const SYS_IPC_SEND: u64 = 4;

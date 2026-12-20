@@ -10,3 +10,7 @@ test_corrupt
 test_ipc
 mkmfs
 hello
+*.obj
+mfs.exe
+mfs.map
+test_snapcmd

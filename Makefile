@@ -30,9 +30,11 @@ endif
 CFLAGS = $(TARGETFLAG) -m64 -mcmodel=large -ffreestanding -fno-pie -fno-stack-protector -nostdlib -isystem . -Wall -Wextra -O0
 ASM = nasm
 ASMFLAGS = -f elf64
-OBJCOPY = objcopy
+OBJCOPY ?= objcopy
+# 交叉构建时一并传给 netdrv 子 Makefile 的 GAS 工具链
+CROSS_AS ?= as
 
-OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o cpu.o idt.o interrupt.o pic.o console.o isr.o usermode.o vmo.o kbdrv.o capacct.o sysinfo.o spinlock.o ata.o
+OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o cpu.o idt.o interrupt.o pic.o console.o isr.o usermode.o vmo.o kbdrv.o capacct.o sysinfo.o spinlock.o ata.o ioport.o
 
 all: kernel.elf
 
@@ -44,9 +46,10 @@ RUSTC ?= rustc
 RUST_OK := $(shell command -v rustc >/dev/null 2>&1 && echo yes)
 ifeq ($(RUST_OK),yes)
 OBJS += rust_kernel.o
-rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs uapp/hello.bin uapp/argv.bin
+rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin net/netstack.bin pkg/dl_main.bin pkg/vf_main.bin pkg/unpack_main.bin pkg/act_main.bin init/init.bin svcmgr/ring3.bin init/rs/mini.o uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin uapp/probe_ipc.bin mfs/mfs.bin mfs/layout.bin
 	$(RUSTC) --crate-type lib --target x86_64-unknown-none --edition 2021 \
-	    -C opt-level=2 --emit=obj -o $@ $<
+	    -C opt-level=2 -C relocation-model=static \
+	    --emit=obj -o $@ $<
 else
 $(info [test] 未检测到 rustc，跳过 Rust 对象（安装 rustup 后自动启用）)
 endif
@@ -83,7 +86,7 @@ kernel.elf: $(OBJS) linker.ld
 	$(LD) -m elf_x86_64 -T linker.ld --no-pie -o kernel.elf $(OBJS)
 
 clean:
-	rm -f *.o *.elf font.o
+	rm -f *.o *.elf font.o init/rs/ring3.o init/init.elf init/init.bin svcmgr/ring3.bin
 
 .PHONY: all clean
 
@@ -103,9 +106,76 @@ spinlock.o: spinlock.asm
 ata.o: ata.S
 	$(CC) $(CFLAGS) -c ata.S -o ata.o
 
+# AT&T 语法 (GAS): 32 位端口 I/O 原语
+ioport.o: ioport.S
+	$(CC) $(CFLAGS) -c ioport.S -o $@
+
+# 用户态网卡驱动服务 (AT&T 汇编): 平坦二进制, 网络规范 §8 装到 0x400000
+netdrv/netdrv.bin: netdrv/netdrv.S
+	$(MAKE) -C netdrv AS="$(CROSS_AS)" LD="$(LD)" OBJCOPY="$(OBJCOPY)"
+
+# 协议栈服务进程 (C): 平坦二进制, 网络规范 §8
+net/netstack.bin: net/netstack_main.c net/stack.c net/eth.c net/tcp.c net/dns.c net/frame.c net/netstack.ld net/build_netstack.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh net/build_netstack.sh
+
+# 包管理器下载进程 (C): 平坦二进制, 包管理器规范 §3
+pkg/dl_main.bin: pkg/dl_main.c pkg/dl_main.ld pkg/build_dl.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_dl.sh
+
+# 包管理器验证进程 (C): 平坦二进制, 包管理器规范 §3
+pkg/vf_main.bin: pkg/vf_main.c pkg/vf_main.ld pkg/build_vf.sh
+pkg/unpack_main.bin: pkg/unpack_main.c pkg/unpack_main.ld pkg/build_unpack.sh
+pkg/act_main.bin: pkg/act_main.c pkg/act_main.ld pkg/build_act.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_vf.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_unpack.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh pkg/build_act.sh
+
+# init 用户态引导程序 (Rust no_std): 平坦二进制, init 规范 §10。
+# 内联构建 (不递归 make): 消除嵌套 make 与主构建并发时的临时文件竞争,
+# 且 rustc 的 init/rs/ring3.o 与内核 rust_kernel.o 各自独立输出。
+init/rs/ring3.o: init/rs/ring3.rs
+	$(RUSTC) --crate-type bin --target x86_64-unknown-none --edition 2021 \
+	    -C panic=abort -C relocation-model=static --emit=obj -o $@ $<
+
+init/rs/mini.o: init/rs/mini.S
+	$(CROSS_AS) $(ASFLAGS) -o $@ $<
+
+init/init.elf: init/rs/ring3.o init/rs/mini.o init/link.ld
+	$(LD) -T init/link.ld -nostdlib --no-pie -o $@ init/rs/ring3.o init/rs/mini.o
+
+init/init.bin: init/init.elf
+	$(OBJCOPY) -O binary $< $@
+
+# svcmgr 用户态引导组件 (NASM Intel 语法): 平坦二进制, 服务管理器规范 S8
+svcmgr/ring3.bin: svcmgr/ring3.asm
+	$(ASM) -f bin $< -o $@
+
 # ── test 分支新增：ring3 用户程序 (NASM -f bin 裸二进制, 经 include_bytes 进内核) ──
 uapp/hello.bin: uapp/hello.asm
 	$(ASM) -f bin $< -o $@
 
+# syscall 压力测试程序 (连续 N 次 SYS_SLEEP), 用于排查多轮 syscall 稳定性
+uapp/stress.bin: uapp/stress.asm
+	$(ASM) -f bin $< -o $@
+
 uapp/argv.bin: uapp/argv.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/probe.bin: uapp/probe.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/probe_blk.bin: uapp/probe_blk.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/probe_tok.bin: uapp/probe_tok.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/probe_wr.bin: uapp/probe_wr.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/probe_rw.bin: uapp/probe_rw.asm
+	$(ASM) -f bin $< -o $@
+
+# 规范 N5/N6 运行时自检: 动态端点创建 + 能力随 IPC 传递环回
+uapp/probe_ipc.bin: uapp/probe_ipc.asm
 	$(ASM) -f bin $< -o $@

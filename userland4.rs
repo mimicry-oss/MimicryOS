@@ -17,10 +17,10 @@ fn token() -> u64 {
     unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD4_TOKEN) as u64 }
 }
 fn ep_q() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_EP_Q) as u64 }
+    unsafe { crate::payload_ep_q() as u64 }
 }
 fn ep_r() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_EP_R) as u64 }
+    unsafe { crate::payload_ep_r() as u64 }
 }
 
 fn glyph(ch: u8, x: i64, y: i64, color: u32) -> i64 {

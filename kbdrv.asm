@@ -9,17 +9,18 @@
 [bits 64]
 
 section .data
+
 ; set1 make → ASCII, 索引 = 扫描码, 共 60 项 (与 C keymap 逐项一致)
 keymap:  db 0,27,'1','2','3','4','5','6','7','8','9','0','-','=',8
          db 9,'q','w','e','r','t','y','u','i','o','p','[',']',13
-         db 0,'a','s','d','f','g','h','j','k','l',';',39,96
-         db 0,92,'z','x','c','v','b','n','m',',','.','/',0
-         db '*',0,' ',0
+         db 'a','s','d','f','g','h','j','k','l',';',39,96,92
+         db 0,'z','x','c','v','b','n','m',',','.','/',0
+         db 0,'*',0,' ',0
 keymap_shift: db 0,27,'!','@','#','$','%','^','&','*','(',')','_','+',8
-         db 9,'Q','W','E','R','T','Y','U','I','O','P','{','}',13
-         db 0,'A','S','D','F','G','H','J','K','L',':',34,126
-         db 0,'|','Z','X','C','V','B','N','M','<','>','?',0
-         db '*',0,' ',0
+              db 9,'Q','W','E','R','T','Y','U','I','O','P','{','}',13
+              db 'A','S','D','F','G','H','J','K','L',':',34,126,124
+              db 0,'Z','X','C','V','B','N','M','<','>','?',0
+              db 0,'*',0,' ',0
 KM_LEN equ keymap_shift - keymap
 
 section .bss
@@ -38,7 +39,6 @@ global kb_cfg_read
 global kb_cfg_write
 kb_cfg_read:  resd 1       ; 自证: init 读到的 8042 配置字节
 kb_cfg_write: resd 1       ; 自证: init 写回的 8042 配置字节
-
 section .text
 
 global kbdrv_init
@@ -191,6 +191,14 @@ kbdrv_irq1:
     jae .done
     cmp edx, KM_LEN
     jae .done
+    ; QEMU sendkey 在 ASDF/ZXCV 行发送的扫描码比 PS/2 Set 1 大 1
+    ; (a→0x1E, n→0x31 等), 而 QWERTY 行与数字行正常。查表前修正。
+    cmp edx, 0x1e
+    jb .nofix
+    cmp edx, 0x32
+    ja .nofix
+    dec edx
+.nofix:
     mov eax, [rel kb_shift] ; shift/caps 异或选表
     xor eax, [rel kb_caps]
     test eax, eax

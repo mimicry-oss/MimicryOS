@@ -14,13 +14,13 @@ const SYS_YIELD: u64 = 12;
 
 // 令牌静态走 crate 路径 (extern "C" 引不到 Rust 命名修饰符号)
 fn t3() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD3_TOKEN) as u64 }
+    unsafe { crate::payload3_token() as u64 }
 }
 fn ep_q() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_EP_Q) as u64 }
+    unsafe { crate::payload_ep_q() as u64 }
 }
 fn ep_r() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD_EP_R) as u64 }
+    unsafe { crate::payload_ep_r() as u64 }
 }
 
 fn sys_open(name: *const u8) -> u64 {

@@ -41,19 +41,23 @@
 | translator | 无 | 用户态 VFS 翻译器纯逻辑核 serve(FsBack) | MemFs 替身，4 项 |
 | 集成 | frame+pagetable+vma | — | test_root.rs，3 项 |
 
-**Ring3 任务表**（调度器容量 12，现用 11）：
+**Ring3 任务表**（调度器容量 24，当前含 MFS/网卡驱动/协议栈/包管理器四进程/init/svcmgr）：
 0 kernel_main/shell · 1-4 内核线程 · 5 userland · 6 userland2(VMO读数+心跳)
 · 7 ELF 任务（tmpfs 装载，退出后槽被回收）· 8 userland3(VFS 翻译器服务)
 · 9 userland4(VFS 客户端 + SYS_SPAWN 演示) · 10 userland5(键盘回显)
 
-**IPC 通道表**（NCHAN=3）：0 任务A→ipc服务 · 1 翻译器请求 · 2 翻译器应答。
+**IPC 通道表**（NCHAN=32）：0 任务A→ipc服务 · 1 翻译器请求 · 2 翻译器应答；动态端点经 SYS_EP_CREATE 分配（N5）。
 recv 系统调用按端点令牌路由；空通道登记每通道等待者后阻塞。
 
 **系统调用号**：0 read(键盘队列, 空则阻塞) · 1 画点/write(fd1→行11,
-fd2→行14) · 2 字形 · 4 IPC_SEND · 5 IPC_RECV · 6 OPEN · 7 WRF · 8 RDF
-· 9 VMO_CREATE · 10 VMO_GETADDR · 11 SPAWN(tmpfs ELF→新任务) · 12 YIELD
-· 13 FILL(先擦后画) · 14 SLEEP(tick 定时, 睡眠表 8 项) · 15 BRK(用户态
-bump 堆, 16MB 起 4MB) · 60 EXIT(死槽回收)。
+fd2→行14, fd3→行20, fd4→行21) · 2 字形 · 4 IPC_SEND · 5 IPC_RECV · 6 OPEN
+· 7 WRF · 8 RDF · 9 VMO_CREATE · 10 VMO_GETADDR · 11 SPAWN(tmpfs ELF→新任务)
+· 18 IO_READ(rdi=令牌 rsi=port rdx=宽度1/2/4 → rax=值) · 19 IO_WRITE(rsi=port rdx=宽度 r10=value)
+· 22 DMA_ALLOC · 23 DMA_ADDR · 24 DMA_FREE · 12 YIELD · 13 FILL(先擦后画) · 14 SLEEP(tick 定时, 睡眠表 8 项) · 15 BRK
+(用户态 bump 堆, 16MB–32MB, 单次 ≤8MB, 按 2MB 叶放行) · 16 WAIT(取子任务
+退出码) · 17 BLKRD(rdi=令牌 rsi=LBA rdx=扇区数 r8=缓冲) · 18 BLKWR · 25 TASK_TERM
+· 26 TASK_WAIT · 27 CAP_GET · 28 EP_CREATE · 29 IPC_RECV_NB · 60 EXIT(死槽回收)
+· 61 SHUTDOWN · 62 REBOOT (仅 init 可用)。
 
 **定时**：kernel.c pit_tick 首行调 rust_tick_hook（每 tick）——Rust 自持
 RUST_TICKS 并唤醒到点睡眠任务。
@@ -120,3 +124,14 @@ NO_EXEC=1<<63（PRESENT 自动置位）。
 4. ⬜ 缺页处理路径
 5. ⬜ fork 的深拷贝 + COW 引用计数
 6. ✅ 用户态地址空间模板（aspace::new_user，待 CR3 切换解锁）
+
+## 附录: 89 轮 mfs.bin 工具链记录
+
+- mfs.bin 原为 MSVC (/Za /kernel /O1) 产物; 89 轮实测其在 guest 内
+  对路径类 IPC (OPEN/MKDIR/CLOSE) 一律 -22 EINVAL, 而宿主机 GCC
+  同源码同请求全部正确。差异机制未定位 (疑似 MSVC 代码生成),
+  已改用 Linux GCC 构建 (mfs/build_gcc.sh): SysV ABI 系统调用桩
+  (原桩为 Win64 序列)、平坦布局 .text@0x401000、layout.bin 三元组
+  (entry, .bss 起, .bss 大小) 供内核装载清零。
+- 若回归 MSVC: 须先定位代码生成差异 (选项: 反汇编 dispatch、
+  /Za 严格模式重放), 否则四进程链会复现 -22。

@@ -47,6 +47,15 @@ SECTIONS
         *(.rodata .rodata.*)                   /* data */
         *(.data .data.*)
     } :boot
+    .netstack_blob : {
+        *(.netstack_blob .netstack_blob.*)
+    } :boot
+    /* .got 必须显式排在 .bss 之前: 作为孤儿段时链接器可能把它放到 .bss 之后,
+       那会把 NOLOAD 的 .bss 空洞写进文件, 让内核体积撞上引导器上限。 */
+    .got : {
+        *(.got)
+        *(.got.plt)
+    } :boot
     .bss (NOLOAD) : {                          /* bss */
         . = ALIGN(16);
         *(.bss .bss.*)

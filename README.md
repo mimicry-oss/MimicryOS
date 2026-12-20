@@ -47,6 +47,13 @@ qemu-system-x86_64 -hda iso_build/myos.img -m 1024M -boot d
 
 (注意：实体机运行需用 dd 将 img 写入 U 盘，请务必核对设备号，后果自负)
 
+**预编译镜像（Release）**：从 Release 下载 `mimicryos.img`（已含内核与 ring3 MFS，
+无需本地构建），直接启动：
+
+```sh
+qemu-system-x86_64 -drive format=raw,file=mimicryos.img -m 1024M
+```
+
 🗺️ 路线图 (Roadmap)
 
 ☑ 修复长模式下堆栈物理地址引发的 Page Fault（已重构至 .bss）

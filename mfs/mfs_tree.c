@@ -646,9 +646,14 @@ static int validate_rec(uint32_t l, uint8_t* lmark, uint32_t parent_min_ino, uin
     if (h->magic != MFS_NODE_MAGIC) return -MFS_EUCLEAN;
 
     if (h->level == 0) {
+        struct mfs_item_hdr* items;
+        struct mfs_key kmin;
         if (mfs_leaf_check(buf)) return -MFS_EUCLEAN;
-        struct mfs_item_hdr* items = (struct mfs_item_hdr*)(buf + 16);
-        if (h->nitems && key_cmp(&items[0].key, &(struct mfs_key){parent_min_ino, parent_min_type, parent_min_off}) < 0)
+        items = (struct mfs_item_hdr*)(buf + 16);
+        kmin.ino = parent_min_ino;
+        kmin.type = parent_min_type;
+        kmin.offset = parent_min_off;
+        if (h->nitems && key_cmp(&items[0].key, &kmin) < 0)
             return -MFS_EUCLEAN;
         return 0;
     }

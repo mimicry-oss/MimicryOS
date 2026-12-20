@@ -28,10 +28,20 @@ pub struct Sleeper {
     pub used: bool,
 }
 
-pub const NSLEEP: usize = 8;
+// [fix] 8 → TASK_SLOTS: 系统并发睡眠者 (init/mfs/netdrv/netstack/四进程
+// 链/shell/内核线程) 超过 8 个时 sleep_push 失败 → SYS_SLEEP 不阻塞 →
+// 忙转, 所有轮询预算瞬间耗尽 (vf/unpack 秒打 NO DATA 即此因)。
+// 上限 = TASK_SLOTS: 睡眠项按任务号索引, 超过任务表容量的项永不唤醒。
+pub const NSLEEP: usize = TASK_SLOTS;
+
+/// 调度器任务槽总数（规范 N7/S7：init + 服务管理器 + MFS 服务端 +
+/// 网卡驱动 + 协议栈 + 4 个包管理客户端 + 服务，需要 >12）。
+pub const TASK_SLOTS: usize = 24;
+/// 其中可供动态 spawn 的槽位（前 2 槽保留给 kernel_main 与保留项）。
+pub const SPAWN_SLOTS: usize = 20;
 
 pub struct Scheduler {
-    pub t: [Task; 14],
+    pub t: [Task; TASK_SLOTS],
     pub n: usize,   // 已占槽上限（死槽可复用）
     pub cur: usize, // 当前运行槽
     pub sleepers: [Sleeper; NSLEEP],
@@ -40,7 +50,7 @@ pub struct Scheduler {
 impl Scheduler {
     pub const fn new() -> Self {
         Scheduler {
-            t: [Task { rsp: 0, live: false, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: 0 }; 14],
+            t: [Task { rsp: 0, live: false, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: 0 }; TASK_SLOTS],
             n: 0,
             cur: 0,
             sleepers: [Sleeper { task: 0, deadline: 0, used: false }; NSLEEP],
@@ -50,7 +60,7 @@ impl Scheduler {
     // 把正在跑的上下文（kernel_main/shell）收编为任务 0:
     // rsp=0 表示还没被打断过, 第一次 tick 自然把真现场存进来
     pub unsafe fn adopt_current(&mut self) -> usize {
-        if self.n >= 14 {
+        if self.n >= TASK_SLOTS {
             return usize::MAX;
         }
         let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
@@ -81,7 +91,7 @@ impl Scheduler {
                 i += 1;
             }
         }
-        if self.n < 12 {
+        if self.n < SPAWN_SLOTS {
             Some(self.n)
         } else {
             None
@@ -221,6 +231,26 @@ impl Scheduler {
         (*t.add(self.cur)).dead = true;
     }
 
+    // 终止指定任务 (init 规范 I3): 标记 dead 并给父留退出事件
+    pub unsafe fn kill(&mut self, idx: usize) -> bool {
+        if idx >= self.n {
+            return false;
+        }
+        let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
+        let task = &mut *t.add(idx);
+        if task.dead {
+            return false;
+        }
+        task.live = false;
+        task.dead = true;
+        let parent = task.parent;
+        if parent != 0xFFFF {
+            self.child_exit(idx, 0xFF);
+            self.wake(parent as usize);
+        }
+        true
+    }
+
     pub unsafe fn wake(&mut self, idx: usize) -> bool {
         if idx < self.n {
             let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
@@ -271,7 +301,7 @@ impl Scheduler {
         cs: u64,
         ss: u64,
     ) -> Option<usize> {
-        if self.n >= 14 {
+        if self.n >= TASK_SLOTS {
             return None;
         }
         let frame = stack_top - (FRAME_SLOTS * 8) as u64;
@@ -356,10 +386,18 @@ mod tests {
     }
 
     #[test]
+    fn t0_slots_expanded() {
+        // 规范 N7/S7：任务槽需容纳 init+svcmgr+MFS+网卡+协议栈+包管理客户端等
+        assert!(TASK_SLOTS >= 20, "任务槽不足，无法容纳 1.0 系统服务");
+        assert_eq!(TASK_SLOTS, 24);
+        assert!(SPAWN_SLOTS > 12);
+    }
+
+    #[test]
     fn t4_slots_cap() {
         let mut stacks = Vec::new();
         let mut s = Scheduler::new();
-        for _ in 0..14 {
+        for _ in 0..TASK_SLOTS {
             let (v, top) = mkstack();
             stacks.push(v);
             assert!(unsafe { s.spawn(0x1000, top) }.is_some());
@@ -424,7 +462,8 @@ mod tests {
         let mut stacks = Vec::new();
         let mut s = Scheduler::new();
         unsafe {
-            for _ in 0..8 {
+            // [fix] NSLEEP 扩到 32 后, 表满/唤醒断言需要 NSLEEP 个真实任务
+            for _ in 0..NSLEEP {
                 let (v, top) = mkstack();
                 stacks.push(v);
                 s.spawn(0x1000, top);
@@ -440,11 +479,11 @@ mod tests {
         // 重复登记拒绝
         assert!(s.sleep_push(0, 300));
         assert!(!s.sleep_push(0, 400));
-        // 表满拒绝
+        // 表满拒绝 (NSLEEP 扩到 32 后, 断言用 usize 任务号)
         for t in 1..NSLEEP {
             assert!(s.sleep_push(t, 1000));
         }
-        assert!(!s.sleep_push(9, 1000));
+        assert!(!s.sleep_push(NSLEEP, 1000));
         // 退出任务的睡眠项到点也不该把它救活 (wake 忽略 dead)
         unsafe { s.exit_cur() };
         assert_eq!(s.sleep_wake(1000), NSLEEP - 1);

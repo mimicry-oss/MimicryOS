@@ -3,7 +3,7 @@
 
 pub const MAX_FILES: usize = 8;
 pub const NAME_LEN: usize = 12;
-pub const FILE_CAP: usize = 256;
+pub const FILE_CAP: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct TmpFile {
@@ -37,12 +37,33 @@ impl TmpFs {
     pub fn open(&mut self, name: &[u8]) -> Option<usize> {
         let mut key = [0u8; NAME_LEN];
         let n = if name.len() > NAME_LEN { NAME_LEN } else { name.len() };
-        key[..n].copy_from_slice(&name[..n]);
+        // key 逐字节构造: 切片拷贝 (memcpy) 在裸机环境不可靠
+        let kp = key.as_mut_ptr();
+        let np = name.as_ptr();
+        let mut k = 0usize;
+        while k < n {
+            unsafe { core::ptr::write(kp.add(k), core::ptr::read(np.add(k))) };
+            k += 1;
+        }
 
         let base = self.f.as_ptr();
+        // 名字逐字节比较: 裸机环境下数组整体比较 (memcmp) 不可靠
         for i in 0..MAX_FILES {
             let e = unsafe { &*base.add(i) };
-            if e.used && e.name == key {
+            if !e.used {
+                continue;
+            }
+            let np = e.name.as_ptr();
+            let mut same = true;
+            let mut k = 0usize;
+            while k < NAME_LEN {
+                if unsafe { core::ptr::read(np.add(k)) } != key[k] {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if same {
                 return Some(i);
             }
         }
@@ -51,7 +72,13 @@ impl TmpFs {
             if !e.used {
                 let m = unsafe { &mut *(base as *mut TmpFile).add(i) };
                 m.used = true;
-                m.name = key;
+                // 名字逐字节写: 数组整体赋值 (memcpy) 在裸机环境不可靠
+                let mp = m.name.as_mut_ptr();
+                let mut k = 0usize;
+                while k < NAME_LEN {
+                    unsafe { core::ptr::write(mp.add(k), key[k]) };
+                    k += 1;
+                }
                 m.size = 0;
                 return Some(i);
             }

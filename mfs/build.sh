@@ -23,6 +23,7 @@ $CC $CFLAGS test_gc.c $CORE -o test_gc $LDFLAGS
 $CC $CFLAGS test_corrupt.c $CORE -o test_corrupt $LDFLAGS
 $CC $CFLAGS test_ipc.c $CORE -o test_ipc $LDFLAGS
 $CC $CFLAGS -DMFS_MKMFS_MAIN mfs_mkmfs.c mfs_tree.o mfs_base.o -o mkmfs $LDFLAGS
+$CC $CFLAGS snapcmd.c test_snapcmd.c -o test_snapcmd $LDFLAGS
 ./test_base
 ./test_tree
 ./test_ops
@@ -32,3 +33,4 @@ $CC $CFLAGS -DMFS_MKMFS_MAIN mfs_mkmfs.c mfs_tree.o mfs_base.o -o mkmfs $LDFLAGS
 ./test_gc
 ./test_corrupt
 ./test_ipc
+./test_snapcmd

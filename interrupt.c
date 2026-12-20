@@ -15,16 +15,34 @@ static const char* exception_names[] = {
     "Reserved", "Reserved", "Security", "Reserved"
 };
 
-void interrupt_dispatcher(interrupt_frame_t* frame) {
+/* [test] 返回新 rsp (0=不切换): ring3 异常杀任务继续跑, 机关同 IRQ 抢占 */
+unsigned long long interrupt_dispatcher(interrupt_frame_t* frame) {
     if (frame->int_no < 32) {
+        /* [test] 钩子: ring3 故障不拖垮内核 (MFS 规范 §2), ring0 仍停机 */
+        {
+            extern unsigned long long rust_fault_kill(interrupt_frame_t* frame);
+            unsigned long long nrsp = rust_fault_kill(frame);
+            if (nrsp != 0) {
+                return nrsp;
+            }
+        }
         print("\n!!! CPU Exception !!!\n  ");
         print(exception_names[frame->int_no]);
         print("\n  RIP: ");
         print_hex((unsigned int)(frame->rip >> 32));  /* 高 32 位先顶着, 反正内核住在高地址 */
         print_hex((unsigned int)frame->rip);
+        if (frame->int_no == 14) {
+            /* 调试: 页错误故障地址 CR2 (定位用户态页错误) */
+            unsigned long long cr2;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            print("\n  CR2: ");
+            print_hex((unsigned int)(cr2 >> 32));
+            print_hex((unsigned int)cr2);
+        }
         print("\n  System halted!\n");
         while(1) { __asm__ volatile("hlt"); }
     }
+    return 0;
 }
 
 unsigned long long irq_dispatcher(interrupt_frame_t* frame) {

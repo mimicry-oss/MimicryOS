@@ -10,7 +10,7 @@ extern "C" {
 }
 
 fn token() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const crate::PAYLOAD2_TOKEN) as u64 }
+    unsafe { crate::payload2_token() as u64 }
 }
 
 const SYS_GLYPH: u64 = 2;

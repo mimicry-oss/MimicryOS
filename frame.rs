@@ -79,6 +79,62 @@ impl FrameAllocator {
         None
     }
 
+    /// 连续分配 n 个帧，返回起始帧号；不足则整体失败并原样归还。
+    /// DMA 缓冲（如网卡接收环）必须物理连续，普通 alloc 的 next-fit 拿不到保证。
+    pub unsafe fn alloc_contiguous(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || self.free_cnt < n || self.nwords == 0 {
+            return None;
+        }
+        // 逐字扫描：找到一段连续空闲位就整段吃掉
+        let mut w = 0usize;
+        while w < self.nwords {
+            let word = *self.bitmap.add(w);
+            if word == !0u64 {
+                w += 1;
+                continue;
+            }
+            // 该字内最长连续空闲段
+            let mut best_start = 0usize;
+            let mut best_len = 0usize;
+            let mut cur_start = 0usize;
+            let mut cur_len = 0usize;
+            let mut b = 0usize;
+            while b < WORD_BITS {
+                if word & (1u64 << b) == 0 {
+                    if cur_len == 0 {
+                        cur_start = b;
+                    }
+                    cur_len += 1;
+                    if cur_len > best_len {
+                        best_len = cur_len;
+                        best_start = cur_start;
+                    }
+                } else {
+                    cur_len = 0;
+                }
+                b += 1;
+            }
+            if best_len >= n {
+                let base = w * WORD_BITS + best_start;
+                if base + n > self.total {
+                    w += 1;
+                    continue;
+                }
+                for i in 0..n {
+                    let idx = base + i;
+                    let wi = idx / WORD_BITS;
+                    let bi = idx % WORD_BITS;
+                    *self.bitmap.add(wi) |= 1u64 << bi;
+                }
+                self.free_cnt -= n;
+                self.hint = w;
+                return Some(base);
+            }
+            w += 1;
+        }
+        None
+    }
+
     /// 从高端分配：怕踩内核镜像的常驻结构（页表等）走这条
     pub unsafe fn alloc_top(&mut self) -> Option<usize> {
         if self.free_cnt == 0 || self.nwords == 0 {
@@ -266,6 +322,65 @@ mod tests {
         // 释放一个低位帧后，hint 应回跳使其可被再次分配
         assert!(unsafe { fa.free(65) });
         assert_eq!(unsafe { fa.alloc() }, Some(65));
+    }
+
+    #[test]
+    fn t08_contiguous_returns_adjacent_frames() {
+        let (_bm, mut fa) = new_alloc(256);
+        unsafe { fa.init_all_used() };
+        unsafe { fa.mark_free_range(0, 256) };
+        let base = unsafe { fa.alloc_contiguous(4) }.unwrap();
+        assert!(base + 4 <= 256);
+        assert_eq!(fa.free_count(), 252);
+    }
+
+    #[test]
+    fn t09_contiguous_skips_used_holes() {
+        let (_bm, mut fa) = new_alloc(256);
+        unsafe { fa.init_all_used() };
+        unsafe { fa.mark_free_range(0, 256) };
+        // 先占掉 0..3，再放回 2、3，造出"低地址有洞"的局面
+        assert_eq!(unsafe { fa.alloc() }, Some(0));
+        assert_eq!(unsafe { fa.alloc() }, Some(1));
+        assert_eq!(unsafe { fa.alloc() }, Some(2));
+        assert_eq!(unsafe { fa.alloc() }, Some(3));
+        unsafe { fa.free(2) };
+        unsafe { fa.free(3) };
+        let base = unsafe { fa.alloc_contiguous(4) }.unwrap();
+        assert!(base >= 2);
+    }
+
+    #[test]
+    fn t10_contiguous_fails_without_enough_space() {
+        let (_bm, mut fa) = new_alloc(128);
+        unsafe { fa.init_all_used() };
+        unsafe { fa.mark_free_range(0, 3) };
+        assert_eq!(unsafe { fa.alloc_contiguous(4) }, None);
+        assert_eq!(fa.free_count(), 3);
+        assert_eq!(unsafe { fa.alloc_contiguous(0) }, None);
+        // 碎片场景: 非连续但总数够, 连续分配仍须失败
+        let (_bm2, mut fa2) = new_alloc(128);
+        unsafe { fa2.init_all_used() };
+        unsafe { fa2.mark_free_range(0, 8) };
+        for _ in 0..6 {
+            unsafe { fa2.alloc() };
+        }
+        unsafe { fa2.free(1) };
+        unsafe { fa2.free(3) };
+        assert_eq!(unsafe { fa2.alloc_contiguous(4) }, None);
+    }
+
+    #[test]
+    fn t11_contiguous_allocation_marks_bits() {
+        let (bm, mut fa) = new_alloc(128);
+        unsafe { fa.init_all_used() };
+        unsafe { fa.mark_free_range(0, 128) };
+        let base = unsafe { fa.alloc_contiguous(8) }.unwrap();
+        for i in 0..8 {
+            let idx = base + i;
+            assert_ne!(bm[idx / WORD_BITS] & (1u64 << (idx % WORD_BITS)), 0);
+        }
+        assert_eq!(unsafe { fa.alloc() }, Some(base + 8));
     }
 
     #[test]
