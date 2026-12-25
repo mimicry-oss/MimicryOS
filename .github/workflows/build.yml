@@ -228,9 +228,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          body: "Preview build before 1.0. Assets: mimicryos.img (bootable), kernel.elf, mfs.bin (spec 5.1/5.2 flat image)."
+          body: "Assets: myos.img (bootable), kernel.elf, mfs.bin (flat image)."
           files: |
             artifacts/mfs-flat/mfs.bin
             artifacts/kernel-elf/kernel.elf
             artifacts/boot-image/myos.img
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-preview') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
